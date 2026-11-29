@@ -23,7 +23,9 @@
 # than git's. ADDED HERE FIRST, AND PORTED TO FounderOS ON 2026-09-29: the
 # MERGE WRAP and TRAILER LINE LENGTH rules in `prbody`, for lines GitHub
 # re-wraps at merge (both stale notes corrected 2026-11-28, the fourth P3
-# advisory of the Tier-2 review of Build Room pull request 169).
+# advisory of the Tier-2 review of Build Room pull request 169; a third
+# copy, under DIVIDER CHARACTER SET, corrected 2026-11-29, the P3 of the
+# Tier-2 review of Build Room pull request 175).
 # CARRIED (2026-11-28): FounderOS's take on the three other P3 advisories of
 # that review and of FounderOS pull request 439 (decision-log v5.52):
 # first_match counts the hit line's number without walking the text, the
@@ -563,9 +565,10 @@ case "$MODE" in
     # DIVIDER CHARACTER SET (Copilot on PR #86, 2026-09-28; measured on git
     # 2.43.0 here and reported for the runner's git): git's divider is `---`
     # followed by a space, a tab, a carriage return, or end-of-line, and
-    # nothing else. `[[:space:]]`, which FounderOS still uses, also matches a
-    # vertical tab or form feed, and under a UTF-8 locale U+3000; git reads
-    # the trailers past all three, so that class rejected readable messages.
+    # nothing else. `[[:space:]]`, which FounderOS used until it took this
+    # class on 2026-09-29, also matches a vertical tab or form feed, and
+    # under a UTF-8 locale U+3000; git reads the trailers past all three, so
+    # that class rejected readable messages.
     # The class is written out, a space and a tab, so it means the same in
     # every locale (it was `[[:blank:]]`, matched under LC_ALL=C), and the
     # match is made in memory (IN MEMORY, under helpers). The CR is
