@@ -194,6 +194,22 @@ describe('gateway-daemon-room · occupancy is due on change and every sixth tick
     assert.deepEqual(worker.dueOccupancy(), [{ lifecycleRoomId: minted.lifecycleRoomId, runtimeRoomId: minted.runtimeRoomId, occupancy: 'OCCUPIED' }], 'only the bound room');
   });
 
+  it('isBound answers true only for a room this worker minted for that lifecycle room and marked bound, and marks nothing', () => {
+    const { runtime } = countedRooms();
+    const worker = new GatewayRoomWorker({ rooms: runtime });
+    const minted = worker.handleRoom(mintRequest());
+    const other = worker.handleRoom(mintRequest());
+    assert.ok(minted);
+    assert.ok(other);
+    assert.equal(worker.isBound(minted.lifecycleRoomId, minted.runtimeRoomId), false, 'minted, not bound');
+    assert.deepEqual(worker.dueOccupancy(), [], 'asking marks nothing');
+    assert.equal(worker.roomBound(minted.lifecycleRoomId, minted.runtimeRoomId), true);
+    assert.equal(worker.isBound(minted.lifecycleRoomId, minted.runtimeRoomId), true);
+    assert.equal(worker.isBound(minted.lifecycleRoomId, other.runtimeRoomId), false, 'another lifecycle room\'s runtime room');
+    assert.equal(worker.isBound(other.lifecycleRoomId, other.runtimeRoomId), false, 'minted for its own lifecycle room, not bound');
+    assert.equal(worker.isBound(uuid(), minted.runtimeRoomId), false, 'a lifecycle room it minted nothing for');
+  });
+
   it('is due once bound, then not until it changes or six ticks pass', () => {
     const { runtime } = countedRooms();
     const worker = new GatewayRoomWorker({ rooms: runtime });
