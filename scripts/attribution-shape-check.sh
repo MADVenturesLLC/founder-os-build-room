@@ -1254,11 +1254,15 @@ case "$MODE" in
       # A character split across a newline (P3 of the Tier-2 review of
       # FounderOS pull request 446 at 9539a64): joining the lines around it
       # makes one character of its two bytes, so first_match counts bytes.
-      rc=0; out="$(LC_ALL="$utf8_locale" PR_BODY=$'\xc2\n\xa2\n---\n\nRole-Id: builder\nActor-Id: session:x\nExecution-Surface: claude-code' bash "$self_abs" prbody 2>/dev/null)" || rc=$?
-      if [[ "$rc" -eq 1 && "$out" == *"PR body: line 3 is a git message divider"* ]]; then
+      # first_match is called directly, in a subshell under the UTF-8
+      # locale: through prbody, BSD tr refuses such a body and stops the
+      # checker before first_match runs (P2 of the Tier-2 confirmation run
+      # at b068f22, where this case went through prbody and failed on macOS).
+      split_hit="$(LC_ALL="$utf8_locale"; if first_match $'\xc2\n\xa2\n--- x' $'^---([ \t]|\r|$)' >/dev/null; then echo "line $HIT_NO"; else echo "no hit"; fi)"
+      if [[ "$split_hit" == "line 3" ]]; then
         echo "selftest ok: unreadable: a character split across a newline does not move the divider's line number"
       else
-        echo "SELFTEST FAIL: unreadable: a character split across a newline does not move the divider's line number (exit $rc)"
+        echo "SELFTEST FAIL: unreadable: a character split across a newline does not move the divider's line number (first_match: $split_hit)"
         fail=1
       fi
       # `git commit` rewrites an invalid byte as Latin-1 before it stores the
