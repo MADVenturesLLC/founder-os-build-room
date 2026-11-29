@@ -29,7 +29,9 @@
 # first_match counts the hit line's number without walking the text, the
 # no-op handler guard also finds a handler on the line after `||`, and
 # `prbody` puts the title and body to the UNREADABLE TEXT test before `tr`
-# or `sed` sees them, with their selftest cases.
+# or `sed` sees them, with their selftest cases; and the correction that
+# took the two P3 advisories of FounderOS's Tier-2 review at 9539a64
+# (first_match counts bytes; the scan skips a line of spaces).
 # CARRIED (2026-11-25): FounderOS's fail-closed reading of the checker's
 # input, from FounderOS merge a83750926d942d74b71f84cee61856c60e40ce28
 # (pull request 439, decision-log v5.46, Tier-2 PASS-WITH-ADVISORIES at
@@ -287,7 +289,11 @@ lines_matching() {
 # to it, since an earlier equal line would have matched first, so the text
 # before that line is cut off in one step (the quoted line is matched
 # literally) and its newlines are counted by word splitting it on newlines
-# and joining the pieces: the newlines are the characters that go.
+# and joining the pieces: the newlines are the bytes that go. The lengths
+# are counted in bytes (LC_ALL=C, in a subshell), since in a multibyte
+# locale the join can fuse two stray bytes a newline kept apart into one
+# character and count one newline too many (P3 of the Tier-2 review of
+# FounderOS pull request 446 at 9539a64).
 # (2026-11-28: this used to walk the text line by line, copying the rest of
 # it at every step, which took seconds for a divider near line 10,000; the
 # P3 advisory of the Tier-2 reviews of FounderOS pull request 439 and Build
@@ -310,7 +316,9 @@ first_match() {
       if [[ "${#pieces[@]}" -gt 0 ]]; then joined="${pieces[*]}"; fi
       if [[ "$had_noglob" -eq 0 ]]; then set +f; fi
       IFS="$saved_ifs"
-      HIT_NO=$(( ${#before} - ${#joined} + 1 )); HIT_LINE="$line"; return 0
+      # Bytes, not characters: in a multibyte locale the join can make one
+      # character of two stray bytes that a newline kept apart.
+      HIT_NO="$(LC_ALL=C; echo $(( ${#before} - ${#joined} + 1 )))"; HIT_LINE="$line"; return 0
     fi
   done
   return 1
@@ -994,8 +1002,9 @@ case "$MODE" in
     # 169): bash reads on past a newline, a comment or a line continuation
     # after `||`, so the handler can sit on a line of its own. A line that
     # ends in `||` (a continuation or a comment may follow it) arms the
-    # check, and the next line that is not a comment trips it when it
-    # begins with the handler. The scan is a function, so the cases after
+    # check, and the next line that is neither a comment nor blank (spaces
+    # and tabs only; P3 of the Tier-2 review of FounderOS pull request 446
+    # at 9539a64) trips it when it begins with the handler. The scan is a function, so the cases after
     # the guards can put small texts to it.
     lt='<'
     here_string="$lt$lt$lt"
@@ -1006,6 +1015,7 @@ case "$MODE" in
     or_open='[|][|][[:space:]]*([\\][[:space:]]*)?(#.*)?$'
     or_handler='^[[:space:]]*(tr''ue|:)([^A-Za-z0-9_-]|$)'
     comment_line='^[[:space:]]*#'
+    blank_line='^[[:space:]]*$'
     # scan_constructs <text>
     # Scans <text> the way this script is scanned, and sets scan_lines,
     # scan_in_checks and the four found_ flags.
@@ -1022,7 +1032,7 @@ case "$MODE" in
       for line in "${scan_src[@]}"; do
         scan_lines=$((scan_lines + 1))
         if [[ "$line" == "  selftest)" ]]; then scan_in_checks=0; fi
-        if [[ "$line" =~ $comment_line ]]; then continue; fi
+        if [[ "$line" =~ $comment_line || "$line" =~ $blank_line ]]; then continue; fi
         if [[ "$line" == *"$here_string"* ]]; then found_here_string=1; fi
         if [[ "$scan_in_checks" -eq 1 ]]; then
           if [[ "$line" =~ $grep_word ]]; then found_grep=1; fi
@@ -1074,6 +1084,7 @@ case "$MODE" in
     st_scan "scan: another command on the next line passes"  0 $'a ||\n    b\n  selftest)'
     st_scan "scan: a longer word on the next line passes"     0 $'a ||\n    trueish\n  selftest)'
     st_scan "scan: a handler after the selftest label passes" 0 $'  selftest)\ndone ||\n    true'
+    st_scan "scan: handler after a line of spaces found"      1 $'done ||\n  \t\n    true\n  selftest)'
     # Absolute path to this script: the fault and unreadable-text cases run
     # it with the working directory inside a throwaway repository, where a
     # relative $0 would not resolve.
@@ -1240,6 +1251,16 @@ case "$MODE" in
       }
       st_named_first "unreadable: a PR body's line is named before tr can stop the checker" tr
       st_named_first "unreadable: a PR body's line is named before sed can stop the checker" sed
+      # A character split across a newline (P3 of the Tier-2 review of
+      # FounderOS pull request 446 at 9539a64): joining the lines around it
+      # makes one character of its two bytes, so first_match counts bytes.
+      rc=0; out="$(LC_ALL="$utf8_locale" PR_BODY=$'\xc2\n\xa2\n---\n\nRole-Id: builder\nActor-Id: session:x\nExecution-Surface: claude-code' bash "$self_abs" prbody 2>/dev/null)" || rc=$?
+      if [[ "$rc" -eq 1 && "$out" == *"PR body: line 3 is a git message divider"* ]]; then
+        echo "selftest ok: unreadable: a character split across a newline does not move the divider's line number"
+      else
+        echo "SELFTEST FAIL: unreadable: a character split across a newline does not move the divider's line number (exit $rc)"
+        fail=1
+      fi
       # `git commit` rewrites an invalid byte as Latin-1 before it stores the
       # message (measured, git 2.43.0: 0xFF is stored as 0xC3 0xBF), so these
       # commits are written as objects, the way another tool could write one.
