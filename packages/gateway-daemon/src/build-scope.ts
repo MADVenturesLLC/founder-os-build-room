@@ -125,16 +125,28 @@ export function touchesGitMetadata(path: string): boolean {
   return path.split(/[\\/]/).some((segment) => segment.toLowerCase() === '.git');
 }
 
+/** The characters a JavaScript `.` does not match without the dotall flag. */
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+
 /**
  * Whether a changed, repository-relative POSIX path lies in scope. Pure: it
  * reads no file. The path must already be relative (the inspection produces
  * only such paths); anything else is outside.
+ *
+ * It agrees with `checkWrite`: the consumed policy matches `<scope path>/**`
+ * as `.*` without the dotall flag, so a line terminator anywhere under a scope
+ * path never matches there, and is not in scope here either. A scope path
+ * itself holds no `\n` or `\r` (canonical form), and is matched literally by
+ * both.
  */
 export function inScope(scope: BuildScope, path: string): boolean {
   if (!isApprovedScope(scope)) return false;
   if (typeof path !== 'string' || path.length === 0 || path.startsWith('/') || touchesGitMetadata(path)) return false;
   if (path.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
-  return scope.scopePaths.some((scopePath) => path === scopePath || path.startsWith(`${scopePath}/`));
+  return scope.scopePaths.some(
+    (scopePath) =>
+      path === scopePath || (path.startsWith(`${scopePath}/`) && !LINE_TERMINATOR.test(path.slice(scopePath.length + 1))),
+  );
 }
 
 /**

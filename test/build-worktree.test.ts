@@ -22,21 +22,35 @@
  *     source carrying a user name or password, not HTTPS to github.com nor a
  *     local file, or a local source in the Gateway's checkout;
  *   - one worktree per runtime room, execution and lifecycle room, even for
- *     two calls at once; an existing directory is neither reused nor touched;
- *   - a base commit the source does not have, a submodule, a non-SHA-1
- *     repository and attributes that change file bytes at checkout leave no
- *     worktree behind;
- *   - every later call needs the writer's execution id, fencing token and
- *     directory;
+ *     two calls at once, for the same room or for two rooms; an existing
+ *     directory is neither reused nor touched;
+ *   - a base commit the source does not have, a submodule, and attributes
+ *     that change file bytes at checkout leave no worktree behind (the SHA-1
+ *     object-format check is defence in depth that no test reaches: fetching
+ *     from a repository of another format into the SHA-1 clone fails first);
+ *   - every later call needs the writer's execution id, worktree identity,
+ *     fencing token and directory; an execution holds one worktree, once, and
+ *     an earlier worktree's identity names nothing in a later one;
  *   - the inspection lists every change, committed or on disk, and stops the
  *     build at any change outside the scope (an edit, a deletion, a mode
  *     change, a retargeted link, an untracked build output, a committed
- *     change reverted on disk), at a head that does not descend from the base,
- *     and at a `.git` that is not the clone's directory; once stopped, every
- *     write and inspection is refused;
+ *     change reverted on disk, a name whose only difference is a leading byte
+ *     order mark), at a run branch that does not descend from the base, at a
+ *     HEAD that is not the run branch, at a submodule committed even in scope,
+ *     at a `.git` that is not the clone's directory, at a planted `commondir`,
+ *     alternates or grafts file or a metadata path made a symbolic link, at an
+ *     object that does not hash to its id, and at a worktree directory that is
+ *     not the one made; once stopped, every write and inspection is refused;
+ *   - a replace reference cannot hide a committed change (with a control: git
+ *     itself, honouring it, sees none);
+ *   - the inspection reads nothing while a Builder process may write, and
+ *     stops the build when one could have written while it read; no write is
+ *     allowed while it runs;
  *   - a refused write stops the build;
+ *   - `inScope` and the consumed write policy agree on a line terminator under
+ *     a scope path;
  *   - the inspection runs none of the Builder's hooks, fsmonitor, pager or
- *     external diff;
+ *     external diff, and opens no FIFO;
  *   - removing a worktree takes its writer, leaves nothing, and frees the
  *     runtime room; the room worker's `isBound` can be the binding source.
  */
@@ -51,6 +65,7 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -59,6 +74,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { planHash, type CanonicalDocument } from '../packages/journal/src/plandoc.js';
 import {
   approvedScope,
@@ -101,12 +117,15 @@ function temporary(): string {
 }
 
 /** git as the test (standing in for the Builder) runs it: no user configuration, a fixed identity. */
-function git(cwd: string, ...args: string[]): string {
+function gitBytes(cwd: string, ...args: string[]): Buffer {
   return execFileSync(GIT, ['-c', 'user.name=builder', '-c', 'user.email=builder@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
     cwd,
-    encoding: 'utf8',
     env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
-  }).trim();
+  });
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return gitBytes(cwd, ...args).toString('utf8').trim();
 }
 
 interface Fixture {
@@ -179,6 +198,7 @@ function setup(options: { source?: Fixture; deps?: Partial<BuildWorktreeDeps>; p
     { worktreeParent: parent, gatewayDirectory, gatewayCheckout, targetRepository: TARGET },
     {
       isBound: (lifecycleRoomId, runtimeRoomId) => bound.has(`${lifecycleRoomId} ${runtimeRoomId}`),
+      writersStopped: () => true,
       sourceUrl: () => source.url,
       gitPath: GIT,
       ...options.deps,
@@ -294,6 +314,21 @@ describe('build-scope · a scope only from a plan whose hash matches', () => {
     }
     assert.equal(checkWrite({ ...scope }, root, 'docs/new.md').ok, false, 'a copied scope admits nothing');
   });
+
+  it('agrees with the consumed policy on a line terminator under a scope path', () => {
+    const root = temporary();
+    mkdirSync(join(root, 'docs'));
+    const scope = scopeFor(base);
+    for (const path of ['docs/a\nb.md', 'docs/a\rb.md', 'docs/a\u2028b.md', 'docs/a\u2029b.md', 'docs/x\n']) {
+      assert.equal(inScope(scope, path), false, JSON.stringify(path));
+      assert.equal(checkWrite(scope, root, path).ok, false, JSON.stringify(path));
+    }
+    // CONTROL: characters a regular expression's `.` does match are in scope by both.
+    for (const path of ['docs/a b.md', 'docs/a\tb.md', 'docs/a\u0085b.md']) {
+      assert.equal(inScope(scope, path), true, JSON.stringify(path));
+      assert.equal(checkWrite(scope, root, path).ok, true, JSON.stringify(path));
+    }
+  });
 });
 
 describe('build-worktree · the fresh clone', () => {
@@ -308,6 +343,7 @@ describe('build-worktree · the fresh clone', () => {
     const settings = git(handle.directory, 'config', '--local', '--name-only', '--list').split('\n');
     assert.deepEqual(settings.filter((name) => /^(remote|credential|url|include)/i.test(name)), []);
     assert.equal(handle.fencingToken, 1);
+    assert.match(handle.worktreeId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     assert.equal(handle.baseSha, s.source.base);
     const inspection = await s.manager.inspect(handle);
     assert.ok(inspection.ok);
@@ -320,11 +356,20 @@ describe('build-worktree · the fresh clone', () => {
     assert.equal(blobId(Buffer.from('readme\n')), git(dir, 'hash-object', 'f'));
   });
 
-  it('reads the Builder\'s worktree with metadata named, hooks and fsmonitor off, no pager and no transport', () => {
+  it('reads the Builder\'s worktree with metadata named, hooks, fsmonitor, replace references, commit graph and multi-pack index off, no pager and no transport', () => {
     const options = readOnlyOptions('/w');
-    for (const option of ['--no-pager', '--git-dir=/w/.git', '--work-tree=/w', 'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'protocol.allow=never', 'safe.directory=/w']) {
+    for (const option of [
+      '--no-pager', '--no-replace-objects', '--git-dir=/w/.git', '--work-tree=/w', 'core.hooksPath=/dev/null', 'core.fsmonitor=false',
+      'core.commitGraph=false', 'core.multiPackIndex=false', 'protocol.allow=never', 'safe.directory=/w',
+    ]) {
       assert.ok(options.includes(option), option);
     }
+  });
+
+  it('will not run without a binding source and a quiescence source', () => {
+    const config = { worktreeParent: '/w', gatewayDirectory: '/g', gatewayCheckout: '/c', targetRepository: TARGET };
+    assert.throws(() => new BuildWorktreeManager(config, { writersStopped: () => true } as unknown as BuildWorktreeDeps), /isBound/);
+    assert.throws(() => new BuildWorktreeManager(config, { isBound: () => true } as unknown as BuildWorktreeDeps), /writersStopped/);
   });
 });
 
@@ -417,6 +462,21 @@ describe('build-worktree · nothing is made where it must not be', () => {
     assert.deepEqual(entries(s.parent), [ids.runtimeRoomId]);
   });
 
+  it('reserves the execution and the lifecycle room as well, so two calls at once for two rooms cannot share either', async () => {
+    const s = setup();
+    const scope = scopeFor(s.source.base);
+    const a = room(s);
+    const b = room(s);
+    const byExecution = await Promise.all([s.manager.prepare({ ...a, scope }), s.manager.prepare({ ...b, executionId: a.executionId, scope })]);
+    assert.deepEqual(byExecution.map((result) => (result.ok ? 'ok' : result.refusal)), ['ok', 'worktree_held']);
+    const c = room(s);
+    const d = { ...room(s), lifecycleRoomId: c.lifecycleRoomId };
+    s.bound.add(`${d.lifecycleRoomId} ${d.runtimeRoomId}`);
+    const byLifecycle = await Promise.all([s.manager.prepare({ ...c, scope }), s.manager.prepare({ ...d, scope })]);
+    assert.deepEqual(byLifecycle.map((result) => (result.ok ? 'ok' : result.refusal)), ['ok', 'worktree_held']);
+    assert.deepEqual(entries(s.parent), [a.runtimeRoomId, c.runtimeRoomId].sort());
+  });
+
   it('neither reuses nor touches a directory that already exists, as after a restart', async () => {
     const s = setup();
     const ids = room(s);
@@ -460,6 +520,7 @@ describe('build-worktree · one writer', () => {
     const handle = await prepared(s);
     const strangers: WorktreeHandle[] = [
       { ...handle, executionId: uuid() },
+      { ...handle, worktreeId: uuid() },
       { ...handle, fencingToken: 2 },
       { ...handle, directory: s.parent },
       { ...handle, runtimeRoomId: `room-${uuid()}` },
@@ -474,6 +535,29 @@ describe('build-worktree · one writer', () => {
     }
     assert.ok(existsSync(handle.directory));
     assert.equal(s.manager.stoppedReason(handle.runtimeRoomId), null, 'a stranger stops nothing');
+  });
+
+  it('gives an execution one worktree, once, and an earlier worktree\'s handle names nothing in a later one in the same room', async () => {
+    const s = setup();
+    const ids = room(s);
+    const scope = scopeFor(s.source.base);
+    const first = await s.manager.prepare({ ...ids, scope });
+    assert.ok(first.ok);
+    assert.ok((await s.manager.remove(first.value)).ok);
+    const reused = await s.manager.prepare({ ...ids, scope });
+    assert.equal(!reused.ok && reused.refusal, 'execution_reused');
+    assert.deepEqual(entries(s.parent), []);
+    const second = await s.manager.prepare({ ...ids, executionId: uuid(), scope });
+    assert.ok(second.ok);
+    assert.equal(second.value.fencingToken, first.value.fencingToken, 'the consumed machine starts every acquisition at token 1');
+    assert.notEqual(second.value.worktreeId, first.value.worktreeId);
+    for (const stale of [first.value, { ...second.value, worktreeId: first.value.worktreeId }]) {
+      const write = s.manager.checkWrite(stale, 'docs/x.md');
+      assert.equal(!write.ok && write.refusal, 'not_writer');
+      const inspection = await s.manager.inspect(stale);
+      assert.equal(!inspection.ok && inspection.refusal, 'not_writer');
+    }
+    assert.ok((await s.manager.inspect(second.value)).ok);
   });
 });
 
@@ -508,6 +592,10 @@ describe('build-worktree · the inspection', () => {
       writeFileSync(join(dir, 'README.md'), 'readme\n');
     }, ['README.md']],
     ['a nested .git directory', (dir) => { mkdirSync(join(dir, 'docs', '.git')); writeFileSync(join(dir, 'docs', '.git', 'config'), ''); }, ['docs/.git/config']],
+    ['a name that differs from a scope path only by a leading byte order mark', (dir) => {
+      mkdirSync(join(dir, '\uFEFFdocs'));
+      writeFileSync(join(dir, '\uFEFFdocs', 'x.md'), 'x\n');
+    }, ['\uFEFFdocs/x.md']],
   ];
   for (const [name, change, paths] of violations) {
     it(`stops the build at ${name}, and refuses every write and inspection after`, async () => {
@@ -525,24 +613,159 @@ describe('build-worktree · the inspection', () => {
     });
   }
 
-  it('follows no link and does not loop on a link to a directory', async () => {
+  it('follows no link, does not loop on a link to a directory, and opens no FIFO', async () => {
     const s = setup();
     const handle = await prepared(s);
     symlinkSync('..', join(handle.directory, 'docs', 'up'));
     symlinkSync('/etc/passwd', join(handle.directory, 'docs', 'passwd'));
+    execFileSync('mkfifo', [join(handle.directory, 'docs', 'fifo')]);
     const result = await s.manager.inspect(handle);
-    assert.ok(result.ok);
-    assert.deepEqual(result.value.changed, ['docs/passwd', 'docs/up']);
+    assert.ok(result.ok, result.ok ? '' : `${result.refusal}: ${result.detail}`);
+    assert.deepEqual(result.value.changed, ['docs/fifo', 'docs/passwd', 'docs/up']);
   });
 
-  it('stops the build at a head that does not descend from the base', async () => {
+  it('stops the build at a run branch that does not descend from the base', async () => {
     const s = setup();
     const handle = await prepared(s);
-    git(handle.directory, 'checkout', '--quiet', '--orphan', 'elsewhere');
-    git(handle.directory, 'commit', '--quiet', '-m', 'unrelated');
+    const orphan = git(handle.directory, 'commit-tree', `${s.source.base}^{tree}`, '-m', 'unrelated');
+    git(handle.directory, 'update-ref', `refs/heads/${RUN_BRANCH}`, orphan);
     const result = await s.manager.inspect(handle);
     assert.equal(!result.ok && result.refusal, 'history_rewritten');
     assert.ok(s.manager.stoppedReason(handle.runtimeRoomId));
+  });
+
+  it('stops the build at a HEAD that is not the run branch\'s commit', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    writeFileSync(join(handle.directory, 'README.md'), 'changed\n');
+    git(handle.directory, 'commit', '--quiet', '-am', 'out of scope, on the run branch');
+    git(handle.directory, 'checkout', '--quiet', '--detach', s.source.base);
+    const result = await s.manager.inspect(handle);
+    assert.equal(!result.ok && result.refusal, 'head_detached');
+    assert.ok(s.manager.stoppedReason(handle.runtimeRoomId));
+  });
+
+  it('stops the build at a submodule committed anywhere, even under a scope path', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    git(handle.directory, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},docs/sub`);
+    git(handle.directory, 'commit', '--quiet', '-m', 'a submodule in scope');
+    const result = await s.manager.inspect(handle);
+    assert.equal(!result.ok && result.refusal, 'unsupported_tree');
+    assert.ok(s.manager.stoppedReason(handle.runtimeRoomId));
+  });
+
+  it('reads past a replace reference: a committed change it hides still stops the build', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    const dir = handle.directory;
+    writeFileSync(join(dir, 'README.md'), 'changed\n');
+    git(dir, 'commit', '--quiet', '-am', 'out of scope');
+    const hidden = git(dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(dir, 'README.md'), 'readme\n');
+    const innocent = git(dir, 'commit-tree', `${s.source.base}^{tree}`, '-p', s.source.base, '-m', 'innocent');
+    git(dir, 'replace', hidden, innocent);
+    // CONTROL: git, honouring the replace reference, sees no change at all.
+    assert.equal(git(dir, 'diff-tree', '-r', '--name-only', s.source.base, 'HEAD'), '');
+    const result = await s.manager.inspect(handle);
+    assert.equal(!result.ok && result.refusal, 'scope_violation');
+    assert.deepEqual(!result.ok && result.paths, ['README.md']);
+  });
+
+  it('checks every object against its id: an object forged in the Builder\'s store stops the build', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    const dir = handle.directory;
+    writeFileSync(join(dir, 'README.md'), 'changed\n');
+    git(dir, 'commit', '--quiet', '-am', 'out of scope');
+    const hidden = git(dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(dir, 'README.md'), 'readme\n');
+    const innocent = git(dir, 'commit-tree', `${s.source.base}^{tree}`, '-p', s.source.base, '-m', 'innocent');
+    const content = gitBytes(dir, 'cat-file', 'commit', innocent);
+    const loose = join(dir, '.git', 'objects', hidden.slice(0, 2), hidden.slice(2));
+    chmodSync(loose, 0o644);
+    writeFileSync(loose, deflateSync(Buffer.concat([Buffer.from(`commit ${String(content.length)}\0`, 'latin1'), content])));
+    // CONTROL: git now hands out the innocent commit under the hidden one's id.
+    assert.equal(gitBytes(dir, 'cat-file', 'commit', hidden).equals(content), true);
+    const result = await s.manager.inspect(handle);
+    assert.equal(!result.ok && result.refusal, 'metadata_replaced');
+    assert.match(!result.ok ? result.detail : '', /does not hash to it/);
+    assert.ok(s.manager.stoppedReason(handle.runtimeRoomId));
+  });
+
+  it('stops the build at a planted commondir, alternates or grafts file, or metadata made a symbolic link', async () => {
+    const plants: [string, (git: string) => void][] = [
+      ['commondir', (meta) => writeFileSync(join(meta, 'commondir'), '../elsewhere\n')],
+      ['alternates', (meta) => writeFileSync(join(meta, 'objects', 'info', 'alternates'), '/nonexistent/objects\n')],
+      ['http-alternates', (meta) => writeFileSync(join(meta, 'objects', 'info', 'http-alternates'), 'https://example.invalid/objects\n')],
+      ['grafts', (meta) => { mkdirSync(join(meta, 'info'), { recursive: true }); writeFileSync(join(meta, 'info', 'grafts'), ''); }],
+      ['a linked config', (meta) => { renameSync(join(meta, 'config'), join(meta, 'config.real')); symlinkSync('config.real', join(meta, 'config')); }],
+      ['linked objects', (meta) => { renameSync(join(meta, 'objects'), join(meta, 'objects.real')); symlinkSync('objects.real', join(meta, 'objects')); }],
+      ['a linked HEAD', (meta) => { renameSync(join(meta, 'HEAD'), join(meta, 'HEAD.real')); symlinkSync('HEAD.real', join(meta, 'HEAD')); }],
+    ];
+    for (const [name, plant] of plants) {
+      const s = setup();
+      const handle = await prepared(s);
+      plant(join(handle.directory, '.git'));
+      const result = await s.manager.inspect(handle);
+      assert.equal(!result.ok && result.refusal, 'metadata_replaced', name);
+      assert.ok(s.manager.stoppedReason(handle.runtimeRoomId), name);
+    }
+  });
+
+  it('stops the build when the worktree directory is no longer the one made', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    renameSync(handle.directory, join(s.root, 'away'));
+    execFileSync('cp', ['-R', '-p', join(s.root, 'away'), handle.directory]);
+    const result = await s.manager.inspect(handle);
+    assert.equal(!result.ok && result.refusal, 'inspection_failed');
+    assert.ok(s.manager.stoppedReason(handle.runtimeRoomId));
+  });
+
+  it('reads nothing while a Builder process may write, and stops the build when one could have written during the read', async () => {
+    let answers: (boolean | 'throw')[] = [];
+    const s = setup({
+      deps: {
+        writersStopped: () => {
+          const answer = answers.shift() ?? true;
+          if (answer === 'throw') throw new Error('cannot tell');
+          return answer;
+        },
+      },
+    });
+    const handle = await prepared(s);
+    for (const before of [false, 'throw'] as const) {
+      answers = [before];
+      const active = await s.manager.inspect(handle);
+      assert.equal(!active.ok && active.refusal, 'writers_active', String(before));
+      assert.equal(s.manager.stoppedReason(handle.runtimeRoomId), null, 'nothing was read, so nothing is judged');
+    }
+    answers = [true, false];
+    const during = await s.manager.inspect(handle);
+    assert.equal(!during.ok && during.refusal, 'inspection_failed');
+    assert.match(s.manager.stoppedReason(handle.runtimeRoomId) ?? '', /while it was read/);
+  });
+
+  it('allows no write and no removal while the worktree is being inspected', async () => {
+    let hold: Promise<boolean> | null = null;
+    const s = setup({ deps: { writersStopped: () => hold ?? true } });
+    const handle = await prepared(s);
+    let release: (value: boolean) => void = () => undefined;
+    hold = new Promise<boolean>((resolvePromise) => {
+      release = resolvePromise;
+    });
+    const inspection = s.manager.inspect(handle);
+    const write = s.manager.checkWrite(handle, 'docs/new.md');
+    assert.equal(!write.ok && write.refusal, 'worktree_busy');
+    const removal = await s.manager.remove(handle);
+    assert.equal(!removal.ok && removal.refusal, 'worktree_busy');
+    hold = null;
+    release(true);
+    const result = await inspection;
+    assert.ok(result.ok);
+    assert.equal(s.manager.stoppedReason(handle.runtimeRoomId), null, 'a refusal for a busy worktree stops nothing');
+    assert.ok(s.manager.checkWrite(handle, 'docs/new.md').ok);
   });
 
   it('stops the build when .git is no longer the clone\'s directory', async () => {
@@ -568,7 +791,7 @@ describe('build-worktree · the inspection', () => {
       writeFileSync(join(hooks, hook), `#!/bin/sh\necho "${hook}" >> ${marker}\n`);
       chmodSync(join(hooks, hook), 0o755);
     }
-    for (const [key, value] of [['core.fsmonitor', script], ['core.pager', script], ['diff.external', script], ['core.hooksPath', hooks], ['pager.diff-tree', script], ['core.sshCommand', script]] as const) {
+    for (const [key, value] of [['core.fsmonitor', script], ['core.pager', script], ['diff.external', script], ['core.hooksPath', hooks], ['pager.diff-tree', script], ['pager.cat-file', script], ['pager.rev-parse', script], ['core.sshCommand', script]] as const) {
       git(handle.directory, 'config', '--local', key, value);
     }
     writeFileSync(join(handle.directory, 'src', 'a.ts'), 'export const a = 4;\n');
