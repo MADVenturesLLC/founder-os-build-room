@@ -172,6 +172,18 @@ export class GatewayRoomWorker implements RoomRequestHandler {
   }
 
   /**
+   * Whether this worker minted `runtimeRoomId` for `lifecycleRoomId` and holds
+   * it bound (`roomBound`). Reads only. The Builder's worktree manager asks it
+   * before it makes a worktree inside a runtime room (executor ruling C3).
+   * Since nothing in step 1 calls `roomBound`, it answers `false` for every
+   * room until a later step tells the daemon of a binding.
+   */
+  isBound(lifecycleRoomId: string, runtimeRoomId: string): boolean {
+    const room = this.byLifecycle.get(lifecycleRoomId);
+    return room !== undefined && room.runtimeRoomId === runtimeRoomId && room.bound;
+  }
+
+  /**
    * The occupancy reports due now: each bound room whose occupancy differs
    * from the one last reported, then each not reported for
    * `OCCUPANCY_REFRESH_TICKS` ticks, longest waiting first. A minted room
