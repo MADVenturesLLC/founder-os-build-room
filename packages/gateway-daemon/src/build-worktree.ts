@@ -62,10 +62,11 @@
  *     reads nothing; finding one could have written during the read, it stops
  *     the build, since that read proves nothing.
  *   - It compares every entry in the worktree with the base tree held in
- *     memory: a file or link added, removed or changed in content or mode, or
- *     anything git could not record. A `.git` anywhere is an entry like any
- *     other and lies in no scope, so a Builder that makes a repository of its
- *     own stops the build.
+ *     memory: a file or link added, removed or changed in content or mode, a
+ *     directory the base does not hold (an empty one included), or anything
+ *     git could not record. A `.git` anywhere, empty or not, is an entry like
+ *     any other and lies in no scope, so a Builder that makes a repository of
+ *     its own stops the build.
  *   - Nothing is followed: `lstat` throughout; a symbolic link is hashed as its
  *     target text; a file is opened with `O_NOFOLLOW` and `O_NONBLOCK` and must
  *     be the very file `lstat` saw (device and inode); a directory is listed in
@@ -90,6 +91,14 @@
  * running the Builder in the worktree, and wiring `writersStopped` to it, is
  * step 4.
  *
+ * REMOVAL deletes both directories and changes no permission it does not have
+ * to: only when a deletion is refused does it give a directory the Gateway's
+ * user owns its owner's read, write and search bits back, adding nothing for
+ * the group or others, and it touches no directory another user owns. Removing
+ * what the builder user owns, once the act on the PC creates that user, is
+ * step 4's to provide; until then such a worktree is `left_behind`, held and
+ * stopped.
+ *
  * IN MEMORY, as the room worker is. A daemon restart loses what it holds; a
  * directory left on disk then makes `prepare` refuse that runtime room
  * (`worktree_exists`) rather than reuse or replace it. Reconciling an
@@ -99,7 +108,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
-import { lstat, mkdir, open, opendir, readlink, realpath, rmdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, opendir, readdir, readlink, realpath, rm, rmdir } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isCanonicalUuid, isValidLifecycleRoomId, isValidRuntimeRoomId } from '../../gateway-protocol/src/index.js';
 import {
@@ -107,7 +116,7 @@ import {
   transitionOwnership,
   type OwnershipState,
 } from '../../madbridge-consumed/src/broker/ownership-machine.js';
-import { childEnvironment, removeCheckout } from './agy-planner-executor.js';
+import { childEnvironment } from './agy-planner-executor.js';
 import { checkWrite as checkScopedWrite, inScope, isApprovedScope, type BuildScope } from './build-scope.js';
 
 /** The local branch the repository is made on. It exists only in the Gateway's repository; nothing pushes it. */
@@ -247,6 +256,8 @@ interface HeldWorktree {
   readonly scope: BuildScope;
   /** The base tree, path (as raw bytes, latin1-decoded) -> mode and blob id, read before the Builder could touch anything. */
   readonly base: ReadonlyMap<string, TreeEntry>;
+  /** Every directory the base tree implies, by the same keys. */
+  readonly baseDirectories: ReadonlySet<string>;
   ownership: OwnershipState;
   /** Why the build stopped, or `null` while it may go on. */
   stopped: string | null;
@@ -401,8 +412,8 @@ export class BuildWorktreeManager {
     worktree.busy = true;
     try {
       try {
-        await removeCheckout(worktree.directory);
-        await removeCheckout(worktree.repository);
+        await removeTree(worktree.directory);
+        await removeTree(worktree.repository);
       } catch (error) {
         worktree.stopped = `left_behind: ${describe(error)}`;
         return refuse('left_behind', describe(error));
@@ -467,7 +478,12 @@ export class BuildWorktreeManager {
     } catch (error) {
       return refuse('source_refused', describe(error));
     }
-    const sourceCheck = await checkSource(source, protectedRoots);
+    let sourceCheck: string | null;
+    try {
+      sourceCheck = await checkSource(source, protectedRoots);
+    } catch (error) {
+      sourceCheck = `the source cannot be read: ${describe(error)}`;
+    }
     if (sourceCheck !== null) return refuse('source_refused', sourceCheck);
 
     const directory = join(parent, runtimeRoomId);
@@ -499,8 +515,8 @@ export class BuildWorktreeManager {
     })().catch((error: unknown): WorktreeResult<ReadonlyMap<string, TreeEntry>> => refuse('clone_failed', describe(error)));
     if (!made.ok) {
       try {
-        await removeCheckout(directory);
-        await removeCheckout(repository);
+        await removeTree(directory);
+        await removeTree(repository);
       } catch (error) {
         return refuse('left_behind', `${made.detail}; and the worktree or its repository could not be removed: ${describe(error)}`);
       }
@@ -529,6 +545,7 @@ export class BuildWorktreeManager {
       identity,
       scope,
       base: made.value,
+      baseDirectories: directoriesOf(made.value),
       ownership,
       stopped: null,
       busy: false,
@@ -592,7 +609,7 @@ export class BuildWorktreeManager {
       base.set(path, { mode, oid });
     }
     const disk = await readWorktree(directory, identity, this.limits);
-    const differing = changedPaths(base, disk);
+    const differing = changedPaths(base, directoriesOf(base), disk);
     if (differing.length > 0) {
       return refuse('checkout_mismatch', 'the files in the worktree are not the base tree byte for byte', differing.map(utf8Path));
     }
@@ -602,7 +619,7 @@ export class BuildWorktreeManager {
   /** The inspection proper. Throws only when a read cannot be made; the caller stops the build then too. */
   private async compare(worktree: HeldWorktree): Promise<WorktreeResult<WorktreeInspection>> {
     const disk = await readWorktree(worktree.directory, worktree.identity, this.limits);
-    const sorted = changedPaths(worktree.base, disk).map(utf8Path).sort();
+    const sorted = changedPaths(worktree.base, worktree.baseDirectories, disk).map(utf8Path).sort();
     const outside = sorted.filter((path) => !inScope(worktree.scope, path));
     if (outside.length > 0) return refuse('scope_violation', `${String(outside.length)} changed path(s) lie outside the scope`, outside);
     return { ok: true, value: Object.freeze({ changed: Object.freeze(sorted) }) };
@@ -661,12 +678,19 @@ class WalkBudget {
   }
 }
 
+/** What one walk found: every non-directory entry, and every directory below the root. */
+interface WorktreeListing {
+  readonly entries: ReadonlyMap<string, DiskEntry>;
+  readonly directories: ReadonlySet<string>;
+}
+
 /**
  * Every file, symbolic link and other non-directory entry under `root`, keyed by
  * its repository-relative path as raw bytes (latin1-decoded, so no name is
- * lost or merged). Paths reach the file system as bytes too. Every entry
- * counts, a `.git` and whatever git would ignore included: git's ignore rules
- * live in files the Builder can write, so the Gateway does not consult them.
+ * lost or merged), and every directory below `root` by the same keys. Paths
+ * reach the file system as bytes too. Every entry counts, a `.git` and
+ * whatever git would ignore included: git's ignore rules live in files the
+ * Builder can write, so the Gateway does not consult them.
  *
  * Nothing is followed: `lstat` throughout, a link is recorded as its target
  * text, a file is opened `O_NOFOLLOW | O_NONBLOCK` and must be the file `lstat`
@@ -675,8 +699,9 @@ class WalkBudget {
  * before anything under it is read. `root` must be the directory `identity`
  * names. A change caught while reading, or a budget overrun, throws.
  */
-async function readWorktree(root: string, identity: Identity, limits: InspectionLimits): Promise<Map<string, DiskEntry>> {
+async function readWorktree(root: string, identity: Identity, limits: InspectionLimits): Promise<WorktreeListing> {
   const found = new Map<string, DiskEntry>();
+  const directories = new Set<string>();
   const budget = new WalkBudget(limits);
   const separator = Buffer.from('/', 'latin1');
   const visit = async (directory: Buffer, prefix: string, seen: BigIntStats): Promise<void> => {
@@ -698,6 +723,7 @@ async function readWorktree(root: string, identity: Identity, limits: Inspection
       const absolute = Buffer.concat([directory, separator, raw]);
       const info = await lstat(absolute, { bigint: true });
       if (info.isDirectory()) {
+        directories.add(path);
         await visit(absolute, path, info);
       } else if (info.isFile()) {
         budget.read(Number(info.size));
@@ -716,7 +742,7 @@ async function readWorktree(root: string, identity: Identity, limits: Inspection
     throw new Error('the worktree directory is not the one prepare made');
   }
   await visit(top, '', info);
-  return found;
+  return { entries: found, directories };
 }
 
 /** A regular file's mode and blob id, read through a descriptor that is provably the file `lstat` saw, and no more bytes than it said. */
@@ -732,7 +758,7 @@ async function readFileEntry(absolute: Buffer, seen: BigIntStats, path: string):
     const chunk = Buffer.allocUnsafe(READ_CHUNK);
     let total = 0;
     for (;;) {
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      const { bytesRead } = await file.read(chunk, 0, Math.min(chunk.length, size - total + 1), null);
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > size) break;
@@ -745,15 +771,70 @@ async function readFileEntry(absolute: Buffer, seen: BigIntStats, path: string):
   }
 }
 
-/** Every path where the worktree differs from the base tree: added, removed, changed in content or mode, or not a blob at all. */
-function changedPaths(base: ReadonlyMap<string, TreeEntry>, disk: ReadonlyMap<string, DiskEntry>): string[] {
+/**
+ * Every path where the worktree differs from the base tree: a file or link
+ * added, removed, changed in content or mode, or not a blob at all; and a
+ * directory the base does not hold. A base directory that is gone shows as its
+ * files gone, since the base holds no empty directory.
+ */
+function changedPaths(base: ReadonlyMap<string, TreeEntry>, baseDirectories: ReadonlySet<string>, disk: WorktreeListing): string[] {
   const changed: string[] = [];
   for (const [path, entry] of base) {
-    const now = disk.get(path);
+    const now = disk.entries.get(path);
     if (now === undefined || now === 'special' || now.mode !== entry.mode || now.oid !== entry.oid) changed.push(path);
   }
-  for (const path of disk.keys()) if (!base.has(path)) changed.push(path);
+  for (const path of disk.entries.keys()) if (!base.has(path)) changed.push(path);
+  for (const path of disk.directories) if (!baseDirectories.has(path)) changed.push(path);
   return changed;
+}
+
+/** Every directory a tree's paths imply: each proper prefix of each path. */
+function directoriesOf(base: ReadonlyMap<string, TreeEntry>): ReadonlySet<string> {
+  const directories = new Set<string>();
+  for (const path of base.keys()) {
+    for (let at = path.indexOf('/'); at !== -1; at = path.indexOf('/', at + 1)) directories.add(path.slice(0, at));
+  }
+  return directories;
+}
+
+/**
+ * Remove a directory tree. When a deletion is refused, give each directory
+ * under it that the Gateway's user owns and cannot fully use its owner's
+ * read, write and search bits back, adding nothing for the group or others
+ * and touching no directory another user owns, then try once more.
+ */
+async function removeTree(path: string): Promise<void> {
+  try {
+    await rm(path, { recursive: true, force: true });
+    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw error;
+  }
+  await restoreOwnerAccess(path);
+  await rm(path, { recursive: true, force: true });
+}
+
+/**
+ * Give every directory under `path` (itself included) that the Gateway's user
+ * owns the owner bits rwx it lacks, and nothing else. Links are not followed.
+ */
+export async function restoreOwnerAccess(path: string): Promise<void> {
+  const uid = process.getuid?.();
+  const separator = Buffer.from('/', 'latin1');
+  const visit = async (directory: Buffer): Promise<void> => {
+    const info = await lstat(directory).catch(() => null);
+    if (info === null || !info.isDirectory()) return;
+    if (uid !== undefined && info.uid === uid && (info.mode & 0o700) !== 0o700) await chmod(directory, (info.mode & 0o7777) | 0o700);
+    let names: Buffer[];
+    try {
+      names = await readdir(directory, { encoding: 'buffer' });
+    } catch {
+      return;
+    }
+    for (const name of names) await visit(Buffer.concat([directory, separator, name]));
+  };
+  await visit(Buffer.from(path, 'utf8'));
 }
 
 /**
@@ -804,7 +885,13 @@ async function checkSource(source: string, protectedRoots: readonly string[]): P
   if (url.search !== '' || url.hash !== '') return 'the source URL carries a query or fragment';
   if (url.protocol === 'https:') return url.hostname === 'github.com' ? null : `the source host ${url.hostname} is not github.com`;
   if (url.protocol !== 'file:' || url.host !== '') return `the source protocol ${url.protocol} is not https: or a local file:`;
-  const local = await realOrResolved(decodeURIComponent(url.pathname));
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(url.pathname);
+  } catch {
+    return 'the source path is not valid percent-encoding';
+  }
+  const local = await realOrResolved(decoded);
   for (const root of protectedRoots) {
     if (overlaps(local, root)) return `the source ${local} overlaps ${root}`;
   }

@@ -22,7 +22,8 @@
  *     approved plan, another repository, an unbound room, a parent in, equal
  *     to or above the Gateway's directory or checkout (by real path), a
  *     source carrying a user name or password, not HTTPS to github.com nor a
- *     local file, or a local source in the Gateway's checkout;
+ *     local file, a local source in the Gateway's checkout, or a local source
+ *     whose path is not valid percent-encoding (refused, never thrown);
  *   - one worktree per runtime room, execution and lifecycle room, even for
  *     two calls at once, for the same room or for two rooms; a worktree or a
  *     repository directory that already exists is neither reused nor touched;
@@ -33,11 +34,12 @@
  *   - every later call needs the writer's execution id, worktree identity,
  *     fencing token and directory; an execution holds one worktree, once, and
  *     an earlier worktree's identity names nothing in a later one;
- *   - the inspection lists every change in the worktree and stops the build at
- *     any outside the scope: an edit, a deletion, a mode change, a retargeted
- *     link, an untracked build output, a name whose only difference is a
- *     leading byte order mark, and a repository the Builder makes, at the top
- *     or under a scope path; once stopped, every write and inspection is
+ *   - the inspection lists every change in the worktree, an empty directory
+ *     included, and stops the build at any outside the scope: an edit, a
+ *     deletion, a mode change, a retargeted link, an untracked build output,
+ *     an empty directory, a name whose only difference is a leading byte order
+ *     mark, and a repository the Builder makes, at the top or under a scope
+ *     path, empty or not; once stopped, every write and inspection is
  *     refused;
  *   - the inspection runs no git, and nothing the Builder plants runs (with a
  *     control: the Builder's own git runs it);
@@ -46,18 +48,20 @@
  *     worktree directory is not the one made. The guards against a file or
  *     directory swapped while the walk runs (the descriptor and real-path
  *     checks) are race guards no fixture triggers;
- *   - each budget (entries, path bytes, bytes read) stops the build when a
- *     worktree goes one entry or one byte past it, with a control: the base
- *     itself, at exactly the budget, passes; and the default budgets admit
- *     the same worktree;
+ *   - each budget (entries, path bytes, bytes read) stops the build when one
+ *     file more (docs/n: one entry, six path bytes, one byte) takes a worktree
+ *     past it, with controls: the base itself, at exactly the budget, passes,
+ *     and the default budgets admit the same worktree;
  *   - asked while a Builder process may write, the inspection refuses before
  *     comparing anything (a change the comparison would stop the build at
  *     stops nothing), and it stops the build when the answer after the read
  *     is not yes; no write and no removal is allowed while it runs;
  *   - a refused write stops the build;
  *   - removing a worktree takes its writer, removes the worktree and its
- *     repository, and frees the runtime room; the room worker's `isBound` can
- *     be the binding source.
+ *     repository, a directory its owner cannot write included, and frees the
+ *     runtime room; giving a directory its access back adds only its owner's
+ *     bits, never the group's or others', and follows no link; the room
+ *     worker's `isBound` can be the binding source.
  */
 
 import { after, describe, it } from 'node:test';
@@ -94,6 +98,7 @@ import {
   REPOSITORY_SUFFIX,
   RUN_BRANCH,
   blobId,
+  restoreOwnerAccess,
   type BuildWorktreeDeps,
   type WorktreeHandle,
 } from '../packages/gateway-daemon/src/build-worktree.js';
@@ -446,6 +451,7 @@ describe('build-worktree · nothing is made where it must not be', () => {
       () => 'git@github.com:MADVenturesLLC/founder-os-build-room.git',
       (s) => `file://${s.gatewayCheckout}`,
       (s) => `file://${join(s.gatewayCheckout, 'sub')}`,
+      () => 'file:///tmp/%E0%A4%A',
     ];
     for (const url of urls) {
       let gatewayCheckout = '';
@@ -591,9 +597,10 @@ describe('build-worktree · the inspection', () => {
     assert.deepEqual(one.value.changed, ['src/a.ts']);
     writeFileSync(join(handle.directory, 'docs', 'new.md'), 'new\n');
     writeFileSync(join(handle.directory, 'docs', 'guide.md'), 'guide, edited\n');
+    mkdirSync(join(handle.directory, 'docs', 'empty'));
     const after = await s.manager.inspect(handle);
     assert.ok(after.ok);
-    assert.deepEqual(after.value, { changed: ['docs/guide.md', 'docs/new.md', 'src/a.ts'] });
+    assert.deepEqual(after.value, { changed: ['docs/empty', 'docs/guide.md', 'docs/new.md', 'src/a.ts'] });
   });
 
   const violations: [string, (dir: string) => void, (paths: readonly string[]) => void][] = [
@@ -602,18 +609,21 @@ describe('build-worktree · the inspection', () => {
     ['a mode change outside the scope', (dir) => chmodSync(join(dir, 'src', 'b.ts'), 0o755), (paths) => assert.deepEqual(paths, ['src/b.ts'])],
     ['an executable bit dropped outside the scope', (dir) => chmodSync(join(dir, 'tools', 'run.sh'), 0o644), (paths) => assert.deepEqual(paths, ['tools/run.sh'])],
     ['a retargeted link outside the scope', (dir) => { unlinkSync(join(dir, 'link')); symlinkSync('src/b.ts', join(dir, 'link')); }, (paths) => assert.deepEqual(paths, ['link'])],
-    ['an untracked build output', (dir) => { mkdirSync(join(dir, 'node_modules', 'x'), { recursive: true }); writeFileSync(join(dir, 'node_modules', 'x', 'index.js'), ''); }, (paths) => assert.deepEqual(paths, ['node_modules/x/index.js'])],
+    ['an untracked build output', (dir) => { mkdirSync(join(dir, 'node_modules', 'x'), { recursive: true }); writeFileSync(join(dir, 'node_modules', 'x', 'index.js'), ''); }, (paths) => assert.deepEqual(paths, ['node_modules', 'node_modules/x', 'node_modules/x/index.js'])],
+    ['an empty directory outside the scope', (dir) => mkdirSync(join(dir, 'src', 'new')), (paths) => assert.deepEqual(paths, ['src/new'])],
+    ['an empty .git directory at the top', (dir) => mkdirSync(join(dir, '.git')), (paths) => assert.deepEqual(paths, ['.git'])],
+    ['an empty .git directory under a scope path', (dir) => mkdirSync(join(dir, 'docs', '.git')), (paths) => assert.deepEqual(paths, ['docs/.git'])],
     ['a name that differs from a scope path only by a leading byte order mark', (dir) => {
-      mkdirSync(join(dir, '﻿docs'));
-      writeFileSync(join(dir, '﻿docs', 'x.md'), 'x\n');
-    }, (paths) => assert.deepEqual(paths, ['﻿docs/x.md'])],
+      mkdirSync(join(dir, '\uFEFFdocs'));
+      writeFileSync(join(dir, '\uFEFFdocs', 'x.md'), 'x\n');
+    }, (paths) => assert.deepEqual(paths, ['\uFEFFdocs', '\uFEFFdocs/x.md'])],
     ['a repository the Builder makes at the top', (dir) => git(dir, '-c', 'init.defaultBranch=main', 'init', '--quiet'), (paths) => {
-      assert.ok(paths.includes('.git/HEAD'), paths.join(', '));
-      assert.ok(paths.every((path) => path.startsWith('.git/')), paths.join(', '));
+      assert.ok(paths.includes('.git') && paths.includes('.git/HEAD'), paths.join(', '));
+      assert.ok(paths.every((path) => path === '.git' || path.startsWith('.git/')), paths.join(', '));
     }],
     ['a repository the Builder makes under a scope path', (dir) => git(join(dir, 'docs'), '-c', 'init.defaultBranch=main', 'init', '--quiet'), (paths) => {
-      assert.ok(paths.includes('docs/.git/HEAD'), paths.join(', '));
-      assert.ok(paths.every((path) => path.startsWith('docs/.git/')), paths.join(', '));
+      assert.ok(paths.includes('docs/.git') && paths.includes('docs/.git/HEAD'), paths.join(', '));
+      assert.ok(paths.every((path) => path === 'docs/.git' || path.startsWith('docs/.git/')), paths.join(', '));
     }],
   ];
   for (const [name, change, check] of violations) {
@@ -812,6 +822,43 @@ describe('build-worktree · removal and the binding source', () => {
     assert.equal(!stale.ok && stale.refusal, 'not_writer', 'the old handle names nothing now');
     const second = await s.manager.prepare({ ...ids, executionId: uuid(), scope });
     assert.ok(second.ok, 'the freed room can have a new worktree');
+  });
+
+  it('removes a directory its owner cannot write, leaving nothing', async () => {
+    const s = setup();
+    const handle = await prepared(s);
+    mkdirSync(join(handle.directory, 'docs', 'locked'));
+    writeFileSync(join(handle.directory, 'docs', 'locked', 'f'), 'x');
+    chmodSync(join(handle.directory, 'docs', 'locked'), 0o500);
+    const removed = await s.manager.remove(handle);
+    assert.ok(removed.ok, removed.ok ? '' : `${removed.refusal}: ${removed.detail}`);
+    assert.deepEqual(entries(s.parent), []);
+  });
+
+  it('gives a directory back only its owner\'s bits, and follows no link', async () => {
+    const root = temporary();
+    const tree = join(root, 'tree');
+    const outside = join(root, 'outside');
+    mkdirSync(join(tree, 'a', 'deep'), { recursive: true });
+    mkdirSync(join(tree, 'b'));
+    mkdirSync(join(tree, 'c'));
+    mkdirSync(outside);
+    writeFileSync(join(tree, 'b', 'file'), 'x');
+    chmodSync(join(tree, 'b', 'file'), 0o444);
+    symlinkSync(outside, join(tree, 'link'));
+    chmodSync(join(tree, 'a', 'deep'), 0o500);
+    chmodSync(join(tree, 'a'), 0o500);
+    chmodSync(join(tree, 'b'), 0o550);
+    chmodSync(join(tree, 'c'), 0o505);
+    chmodSync(outside, 0o500);
+    await restoreOwnerAccess(tree);
+    const mode = (path: string) => statSync(path).mode & 0o7777;
+    assert.equal(mode(join(tree, 'a')), 0o700);
+    assert.equal(mode(join(tree, 'a', 'deep')), 0o700);
+    assert.equal(mode(join(tree, 'b')), 0o750);
+    assert.equal(mode(join(tree, 'c')), 0o705);
+    assert.equal(mode(join(tree, 'b', 'file')), 0o444, 'a file is not touched');
+    assert.equal(mode(outside), 0o500, 'a link is not followed');
   });
 
   it('takes the room worker\'s isBound as the binding source', async () => {
