@@ -51,25 +51,37 @@
  *     before the read and again after it). Asked while one can, it refuses and
  *     reads nothing; finding one could have written during the read, it stops
  *     the build, since that read proves nothing.
- *   - It changes nothing and runs only plumbing (`rev-parse` for the two
- *     references, `cat-file --batch` for objects), with `--git-dir` named
- *     outright, hooks pointed at `/dev/null`, fsmonitor, the commit graph and
- *     the multi-pack index off, replace references and grafts off, no pager,
- *     and every transport forbidden (`protocol.allow=never`), so nothing the
- *     Builder planted runs as the Gateway's user and no lazy fetch can reach a
- *     network. A `.git` that is not a directory, a `HEAD`, `config` or
- *     `packed-refs` that is not a file, `objects` or `refs` that is not a
- *     directory, and any `commondir`, alternates or grafts file is refused
- *     outright.
+ *   - git never reads the Builder's configuration or references. A setting
+ *     there can override any `-c` default given per protocol, name a promisor
+ *     remote whose lazy fetch runs a program, include another file, or expand
+ *     a reference name, so the Gateway gives git none of it. It reads the two
+ *     references itself, exactly: `HEAD` must be the file git writes for a
+ *     checked-out `refs/heads/buildroom-run`, and that branch is read from its
+ *     loose file or, failing that, from `packed-refs`, with no name expansion.
+ *     Objects are read by one `cat-file --batch` child whose repository is a
+ *     scratch one the Gateway makes in its own temporary directory (its own
+ *     configuration, no remote, no references), pointed at the worktree's
+ *     object store alone (`GIT_OBJECT_DIRECTORY`), with transport refused
+ *     whatever any configuration says (`GIT_ALLOW_PROTOCOL` empty), lazy
+ *     fetching off, replace references, grafts, the commit graph and the
+ *     multi-pack index off, hooks pointed at `/dev/null`, and no pager. A
+ *     `.git` that is not the directory the clone made (by device and inode), a
+ *     `HEAD`, `config` or `packed-refs` that is not a file, `objects` or
+ *     `refs` that is not a directory, and any `commondir`, alternates, grafts
+ *     file or `reftable` directory is refused outright.
  *   - It checks every commit and tree it reads against its id by its own
  *     SHA-1 hashing, and walks history and trees itself: nothing comes from
  *     `diff-tree`, `merge-base` or `ls-tree`, so no replace reference, graft,
  *     commit graph, submodule setting, forged object or other metadata in the
  *     Builder's `.git` can change what is compared. An object that does not
- *     hash to its id is refused as `metadata_replaced`.
- *   - `HEAD` must be the run branch's commit, and that commit must descend from
- *     the base; its tree, and the files on disk, are each compared with the
- *     base tree held in memory.
+ *     hash to its id is refused as `metadata_replaced`. Every walk has a
+ *     budget counted as it goes, never only per object: commits named on the
+ *     way to the base, objects read, tree entries path by path, and entries on
+ *     disk (`INSPECTION_LIMITS`), so a few small objects that name each other
+ *     many times over cannot exhaust the Gateway's memory.
+ *   - `HEAD` must name the run branch, and the run branch's commit must
+ *     descend from the base; its tree (an empty subtree included), and the
+ *     files on disk, are each compared with the base tree held in memory.
  *   - The files on disk are read directly: `lstat`, never `stat`; a symbolic
  *     link is hashed as its target text and never followed; a file is opened
  *     with `O_NOFOLLOW` and `O_NONBLOCK` and must be the very file `lstat` saw
@@ -80,9 +92,9 @@
  *     between two of its own system calls, which is why the walk runs only
  *     once `writersStopped` holds, and why it asks again after.
  *
- * A change anywhere outside the scope, committed or not, a head that is not the
- * run branch or does not descend from the base, or a submodule committed
- * anywhere stops the build: the worktree refuses every later write and
+ * A change anywhere outside the scope, committed or not, a `HEAD` that does not
+ * name the run branch, a run branch that does not descend from the base, a
+ * submodule committed anywhere, or a walk over its budget stops the build: the worktree refuses every later write and
  * inspection. So does a refused write (executor ruling B4: "A write outside the
  * approved plan's canonical scope paths never runs; it stops the build"), and
  * so does an inspection that cannot finish, since a check that did not run is
@@ -98,7 +110,8 @@
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
-import { lstat, mkdir, open, readdir, readlink, realpath } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { isCanonicalUuid, isValidLifecycleRoomId, isValidRuntimeRoomId } from '../../gateway-protocol/src/index.js';
@@ -119,13 +132,25 @@ const DEFAULT_GIT = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 300_000;
 const GIT_MAX_OUTPUT = 64 * 1024 * 1024;
 const FULL_SHA = /^[0-9a-f]{40}$/;
-/** At most this many commits and trees are read in one inspection. */
-const MAX_OBJECTS = 200_000;
 /** No commit or tree read in an inspection may be larger. */
 const MAX_OBJECT_BYTES = 16 * 1024 * 1024;
-/** At most this many entries on disk are read in one inspection. */
-const MAX_DISK_ENTRIES = 1_000_000;
+/** No `HEAD` or loose reference file may be larger. */
+const MAX_REF_FILE_BYTES = 4096;
+/** No `packed-refs` may be larger. */
+const MAX_PACKED_REFS_BYTES = 64 * 1024 * 1024;
 const READ_CHUNK = 1024 * 1024;
+
+/** The budgets of one inspection, each counted as the walk goes. */
+export interface InspectionLimits {
+  /** Commits and trees read, and distinct commits named on the way from the run branch to the base. */
+  readonly objects: number;
+  /** Tree entries, counted path by path: a subtree named twice counts twice. */
+  readonly treeEntries: number;
+  /** Entries on disk. */
+  readonly diskEntries: number;
+}
+
+export const INSPECTION_LIMITS: InspectionLimits = Object.freeze({ objects: 200_000, treeEntries: 1_000_000, diskEntries: 1_000_000 });
 
 export interface BuildWorktreeConfig {
   /** Absolute. Each worktree is made directly under it, named by its runtime room. */
@@ -152,6 +177,8 @@ export interface BuildWorktreeDeps {
   readonly sourceUrl?: (repository: string) => string;
   /** The git binary. Default `/usr/bin/git`, as the Planner's checkout uses. */
   readonly gitPath?: string;
+  /** Lower budgets than `INSPECTION_LIMITS`, for tests. A value can only lower a budget, never raise it. */
+  readonly limits?: Partial<InspectionLimits>;
 }
 
 export interface WorktreeRequest {
@@ -232,6 +259,8 @@ interface HeldWorktree {
   readonly directory: string;
   /** The worktree directory as `prepare` made it: a directory put in its place is not it. */
   readonly identity: Identity;
+  /** Its `.git` directory as the clone made it: likewise. */
+  readonly metadataIdentity: Identity;
   readonly scope: BuildScope;
   /** The base tree, path (as raw bytes, latin1-decoded) -> mode and blob id, read before the Builder could touch anything. */
   readonly base: ReadonlyMap<string, TreeEntry>;
@@ -254,6 +283,7 @@ export class BuildWorktreeManager {
   private readonly retired = new Set<string>();
   private readonly gitPath: string;
   private readonly sourceUrl: (repository: string) => string;
+  private readonly limits: InspectionLimits;
 
   constructor(
     private readonly config: BuildWorktreeConfig,
@@ -274,6 +304,13 @@ export class BuildWorktreeManager {
     this.gitPath = deps.gitPath ?? DEFAULT_GIT;
     if (!isAbsolute(this.gitPath)) throw new Error('gitPath must be an absolute path');
     this.sourceUrl = deps.sourceUrl ?? ((repository) => `https://github.com/${repository}.git`);
+    const lower = (name: keyof InspectionLimits): number => {
+      const given = deps.limits?.[name];
+      if (given === undefined) return INSPECTION_LIMITS[name];
+      if (!Number.isSafeInteger(given) || given < 1) throw new Error(`limits.${name} must be a positive integer`);
+      return Math.min(given, INSPECTION_LIMITS[name]);
+    };
+    this.limits = Object.freeze({ objects: lower('objects'), treeEntries: lower('treeEntries'), diskEntries: lower('diskEntries') });
   }
 
   /** Make the worktree for a bound runtime room, or say why not. Nothing is left on disk after a refusal, or the refusal is `left_behind`. */
@@ -472,6 +509,19 @@ export class BuildWorktreeManager {
       }
       return made;
     }
+    let metadataIdentity: Identity;
+    try {
+      const metadata = await lstat(join(directory, '.git'), { bigint: true });
+      if (!metadata.isDirectory()) throw new Error('.git is not a directory');
+      metadataIdentity = { dev: metadata.dev, ino: metadata.ino };
+    } catch (error) {
+      try {
+        await removeCheckout(directory);
+      } catch (removal) {
+        return refuse('left_behind', `${describe(error)}; and ${directory} could not be removed: ${describe(removal)}`);
+      }
+      return refuse('clone_failed', describe(error));
+    }
 
     const worktreeId = randomUUID();
     const ownership = transitionOwnership(
@@ -492,6 +542,7 @@ export class BuildWorktreeManager {
       worktreeId,
       directory,
       identity,
+      metadataIdentity,
       scope,
       base: made.value,
       ownership,
@@ -549,7 +600,7 @@ export class BuildWorktreeManager {
       if (type !== 'blob') return refuse('unsupported_tree', `the base tree holds a ${type} at ${utf8Path(path)}`);
       base.set(path, { mode, oid });
     }
-    const disk = await readWorktree(directory, null);
+    const disk = await readWorktree(directory, null, this.limits.diskEntries);
     const differing = changedPaths(base, disk);
     if (differing.length > 0) {
       return refuse('checkout_mismatch', 'the files on disk are not the base tree byte for byte', differing.map(utf8Path));
@@ -564,41 +615,55 @@ export class BuildWorktreeManager {
     if (root === null || !root.isDirectory() || root.dev !== worktree.identity.dev || root.ino !== worktree.identity.ino) {
       return refuse('inspection_failed', 'the worktree directory is not the one prepare made');
     }
-    const tampered = await metadataTampering(directory);
+    const metadata = join(directory, '.git');
+    const tampered = await metadataTampering(metadata, worktree.metadataIdentity);
     if (tampered !== null) return refuse('metadata_replaced', tampered);
-    const read = (args: readonly string[]) => this.git([...readOnlyOptions(directory), ...args], directory);
+    const branch = await readRunBranch(metadata);
+    if (!branch.ok) return branch;
+    const branchSha = branch.value;
 
-    const branch = await read(['rev-parse', '--verify', '--quiet', `refs/heads/${RUN_BRANCH}`]);
-    const branchSha = branch.stdout.toString('utf8').trim();
-    if (branch.code !== 0 || !FULL_SHA.test(branchSha)) return refuse('inspection_failed', `the run branch ${RUN_BRANCH} cannot be resolved`);
-    const head = await read(['rev-parse', '--verify', '--quiet', 'HEAD']);
-    const headSha = head.stdout.toString('utf8').trim();
-    if (head.code !== 0 || headSha !== branchSha) {
-      return refuse('head_detached', `HEAD is not the run branch's commit ${branchSha}`);
-    }
+    const committed = await this.readCommitted(join(metadata, 'objects'), branchSha, worktree.scope.baseSha);
+    if (!committed.ok) return committed;
 
-    const store = new ObjectStore(this.gitPath, [...readOnlyOptions(directory), 'cat-file', '--batch'], directory);
-    let committed: ReadonlyMap<string, TreeEntry>;
-    try {
-      if (!(await descendsFrom(store, branchSha, worktree.scope.baseSha))) {
-        return refuse('history_rewritten', `${branchSha} does not descend from the base ${worktree.scope.baseSha}`);
-      }
-      const tree = await commitTree(store, branchSha);
-      if (!tree.ok) return tree;
-      committed = tree.value;
-    } catch (error) {
-      if (error instanceof ObjectMismatch) return refuse('metadata_replaced', error.message);
-      throw error;
-    } finally {
-      store.close();
-    }
-
-    const changed = new Set<string>(changedPaths(worktree.base, committed));
-    for (const path of changedPaths(worktree.base, await readWorktree(directory, worktree.identity))) changed.add(path);
+    const changed = new Set<string>(changedPaths(worktree.base, committed.value));
+    for (const path of changedPaths(worktree.base, await readWorktree(directory, worktree.identity, this.limits.diskEntries))) changed.add(path);
     const sorted = [...changed].map(utf8Path).sort();
     const outside = sorted.filter((path) => !inScope(worktree.scope, path));
     if (outside.length > 0) return refuse('scope_violation', `${String(outside.length)} changed path(s) lie outside the scope`, outside);
     return { ok: true, value: Object.freeze({ head: branchSha, changed: Object.freeze(sorted) }) };
+  }
+
+  /**
+   * Whether `head` descends from `base`, and its full tree, read from the
+   * worktree's object store through a scratch repository of the Gateway's
+   * own, so git reads none of the Builder's configuration or references. The
+   * scratch repository is removed after.
+   */
+  private async readCommitted(objectDirectory: string, head: string, base: string): Promise<WorktreeResult<ReadonlyMap<string, DiskEntry>>> {
+    const scratch = await mkdtemp(join(tmpdir(), 'buildroom-inspect-'));
+    try {
+      await writeScratchRepository(scratch);
+      const store = new ObjectStore(
+        this.gitPath,
+        [...inspectionOptions(scratch), 'cat-file', '--batch'],
+        scratch,
+        inspectionEnvironment(objectDirectory),
+        this.limits.objects,
+      );
+      try {
+        if (!(await descendsFrom(store, head, base, this.limits.objects))) {
+          return refuse('history_rewritten', `${head} does not descend from the base ${base}`);
+        }
+        return await commitTree(store, head, this.limits.treeEntries);
+      } catch (error) {
+        if (error instanceof ObjectMismatch) return refuse('metadata_replaced', error.message);
+        throw error;
+      } finally {
+        store.close();
+      }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
   }
 
   private git(args: readonly string[], cwd: string): Promise<{ code: number; stdout: Buffer }> {
@@ -628,26 +693,111 @@ function gitEnvironment(): Record<string, string> {
 }
 
 /**
- * The options every read in a worktree the Builder may have written runs with:
- * the metadata named outright, hooks and fsmonitor off, no replace references,
- * commit graph or multi-pack index, no pager, and no transport of any kind.
- * `safe.directory` names this worktree alone, so git reads it even once the
- * builder user owns its files.
+ * The options the inspection's object reader runs with: the Gateway's own
+ * scratch repository as the repository, so git reads no configuration and no
+ * reference of the Builder's; hooks off; no replace references, commit graph
+ * or multi-pack index; no pager; and no transport.
  */
-export function readOnlyOptions(directory: string): readonly string[] {
+export function inspectionOptions(scratchGitDir: string): readonly string[] {
   return [
     '--no-pager',
     '--no-replace-objects',
-    `--git-dir=${join(directory, '.git')}`,
-    `--work-tree=${directory}`,
+    `--git-dir=${scratchGitDir}`,
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.fsmonitor=false',
-    '-c', 'core.untrackedCache=false',
     '-c', 'core.commitGraph=false',
     '-c', 'core.multiPackIndex=false',
     '-c', 'protocol.allow=never',
-    '-c', `safe.directory=${directory}`,
   ];
+}
+
+/**
+ * The environment the inspection's object reader runs with: `gitEnvironment`,
+ * the worktree's object store as the only object store, every transport
+ * refused whatever any configuration says (an empty `GIT_ALLOW_PROTOCOL` allows
+ * none and overrides `protocol.<name>.allow`), and no lazy fetch.
+ */
+export function inspectionEnvironment(objectDirectory: string): Record<string, string> {
+  return { ...gitEnvironment(), GIT_OBJECT_DIRECTORY: objectDirectory, GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' };
+}
+
+/** A bare repository of the Gateway's own, with no remote, reference or object: git needs one to read objects at all. */
+async function writeScratchRepository(directory: string): Promise<void> {
+  await mkdir(join(directory, 'refs'), { mode: 0o700 });
+  await mkdir(join(directory, 'objects'), { mode: 0o700 });
+  await writeFile(join(directory, 'HEAD'), 'ref: refs/heads/inspection\n', { mode: 0o600, flag: 'wx' });
+  await writeFile(join(directory, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = true\n', { mode: 0o600, flag: 'wx' });
+}
+
+/**
+ * The run branch's commit, read as git's files backend reads it but with no
+ * name expansion: `HEAD` must be exactly the file git writes when the run
+ * branch is checked out; the loose file `refs/heads/buildroom-run` (a regular
+ * file holding a full object id) wins; failing that, the one line naming it in
+ * `packed-refs`, every line of which must be one git writes. Anything else is
+ * refused.
+ */
+async function readRunBranch(metadata: string): Promise<WorktreeResult<string>> {
+  const refName = `refs/heads/${RUN_BRANCH}`;
+  const head = await readSmallFile(join(metadata, 'HEAD'), MAX_REF_FILE_BYTES);
+  if (head === null) return refuse('inspection_failed', '.git/HEAD does not exist');
+  if (head.toString('latin1') !== `ref: ${refName}\n`) return refuse('head_detached', `HEAD does not name the run branch ${refName}`);
+
+  const loosePath = join(metadata, 'refs', 'heads', RUN_BRANCH);
+  const loose = await lstatOrNull(loosePath);
+  if (loose !== null && !loose.isDirectory()) {
+    if (!loose.isFile()) return refuse('metadata_replaced', `${refName} is not a regular file`);
+    const text = (await readSmallFile(loosePath, MAX_REF_FILE_BYTES))?.toString('latin1') ?? '';
+    const match = /^([0-9a-f]{40})\n$/.exec(text);
+    if (match === null) return refuse('inspection_failed', `${refName} does not hold a full object id`);
+    return { ok: true, value: match[1] as string };
+  }
+
+  const packed = await readSmallFile(join(metadata, 'packed-refs'), MAX_PACKED_REFS_BYTES);
+  if (packed === null) return refuse('inspection_failed', `the run branch ${refName} does not exist`);
+  const lines = packed.toString('latin1').split('\n');
+  if (lines.pop() !== '') return refuse('inspection_failed', 'packed-refs does not end with a newline');
+  let found: string | null = null;
+  for (const [index, line] of lines.entries()) {
+    if (index === 0 && line.startsWith('# pack-refs with:')) continue;
+    if (/^\^[0-9a-f]{40}$/.test(line)) continue;
+    const match = /^([0-9a-f]{40}) (refs\/[^\0\n]+)$/.exec(line);
+    if (match === null) return refuse('inspection_failed', `packed-refs line ${String(index + 1)} is not one git writes`);
+    if (match[2] !== refName) continue;
+    if (found !== null) return refuse('inspection_failed', `packed-refs names ${refName} twice`);
+    found = match[1] as string;
+  }
+  if (found === null) return refuse('inspection_failed', `the run branch ${refName} does not exist`);
+  return { ok: true, value: found };
+}
+
+/**
+ * A small regular file's bytes, read through a descriptor that is provably
+ * the file `lstat` saw, or `null` when there is none. A link, a FIFO or any
+ * other kind of file, or one over `max` bytes, throws.
+ */
+async function readSmallFile(path: string, max: number): Promise<Buffer | null> {
+  const seen = await lstatOrNull(path);
+  if (seen === null) return null;
+  if (!seen.isFile()) throw new Error(`${path} is not a regular file`);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (!opened.isFile() || opened.dev !== seen.dev || opened.ino !== seen.ino) throw new Error(`${path} changed while it was read`);
+    if (opened.size > BigInt(max)) throw new Error(`${path} is larger than ${String(max)} bytes`);
+    const size = Number(opened.size);
+    const content = Buffer.alloc(size);
+    let total = 0;
+    while (total < size) {
+      const { bytesRead } = await file.read(content, total, size - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total !== size) throw new Error(`${path} changed while it was read`);
+    return content;
+  } finally {
+    await file.close();
+  }
 }
 
 /** The fingerprint the ownership machine binds: SHA-256 over the repository and the base commit. */
@@ -668,16 +818,19 @@ export function blobId(content: Buffer): string {
 }
 
 /**
- * Why the worktree's `.git` is not one the inspection reads, or `null`: not a
- * directory; a `HEAD`, `config` or `packed-refs` that is not a regular file, or
- * `objects` or `refs` that is not a directory (a symbolic link is neither); or
- * any file that would make git read objects, references or history from
- * somewhere else.
+ * Why the worktree's `.git` is not one the inspection reads, or `null`: not the
+ * directory the clone made (by device and inode); a `HEAD`, `config` or
+ * `packed-refs` that is not a regular file, or `objects` or `refs` that is not
+ * a directory (a symbolic link is neither); any file that would make git read
+ * objects, references or history from somewhere else; or a `reftable`
+ * directory, whose references git would read in place of the files the
+ * inspection reads.
  */
-async function metadataTampering(directory: string): Promise<string | null> {
-  const metadata = join(directory, '.git');
+async function metadataTampering(metadata: string, identity: Identity): Promise<string | null> {
   const top = await lstatOrNull(metadata);
-  if (top === null || !top.isDirectory()) return '.git is not the directory the clone made';
+  if (top === null || !top.isDirectory() || top.dev !== identity.dev || top.ino !== identity.ino) {
+    return '.git is not the directory the clone made';
+  }
   const kinds: readonly (readonly [string, 'file' | 'directory'])[] = [
     ['HEAD', 'file'],
     ['config', 'file'],
@@ -689,7 +842,7 @@ async function metadataTampering(directory: string): Promise<string | null> {
     const info = await lstatOrNull(join(metadata, name));
     if (info !== null && !(kind === 'file' ? info.isFile() : info.isDirectory())) return `.git/${name} is not a ${kind}`;
   }
-  for (const name of ['commondir', 'objects/info/alternates', 'objects/info/http-alternates', 'info/grafts']) {
+  for (const name of ['commondir', 'objects/info/alternates', 'objects/info/http-alternates', 'info/grafts', 'reftable']) {
     if ((await lstatOrNull(join(metadata, name))) !== null) return `.git/${name} exists; the inspection reads only the clone's own objects and history`;
   }
   return null;
@@ -727,8 +880,14 @@ class ObjectStore {
   private reads = 0;
   private readonly timer: NodeJS.Timeout;
 
-  constructor(gitPath: string, args: readonly string[], cwd: string) {
-    this.child = spawn(gitPath, [...args], { cwd, env: gitEnvironment(), stdio: ['pipe', 'pipe', 'ignore'] });
+  constructor(
+    gitPath: string,
+    args: readonly string[],
+    cwd: string,
+    env: Record<string, string>,
+    private readonly maxReads: number,
+  ) {
+    this.child = spawn(gitPath, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
     this.child.stdout.on('data', (chunk: Buffer) => {
       this.chunks.push(chunk);
       this.length += chunk.length;
@@ -755,7 +914,7 @@ class ObjectStore {
     if (this.waiting !== null) throw new Error('one object is read at a time');
     if (!FULL_SHA.test(oid)) throw new Error(`${oid} is not an object id`);
     this.reads += 1;
-    if (this.reads > MAX_OBJECTS) throw new Error(`more than ${String(MAX_OBJECTS)} objects would be read`);
+    if (this.reads > this.maxReads) throw new Error(`more than ${String(this.maxReads)} objects would be read`);
     const record = await new Promise<ObjectRecord>((resolvePromise, reject) => {
       this.waiting = { oid, resolve: resolvePromise, reject };
       this.child.stdin.write(`${oid}\n`);
@@ -860,9 +1019,11 @@ function parseCommit(content: Buffer): ParsedCommit {
  * Whether `base` is `head` or an ancestor of it, by the parents read from
  * verified commits. Every commit reachable from `head` is read, except that
  * nothing is read past `base` (the shallow clone holds none of its parents); a
- * commit that cannot be read stops the inspection.
+ * commit that cannot be read stops the inspection, and so does a history that
+ * names more than `limit` distinct commits, counted as they are named, so a
+ * commit that lists a great many parents cannot grow the queue unbounded.
  */
-async function descendsFrom(store: ObjectStore, head: string, base: string): Promise<boolean> {
+async function descendsFrom(store: ObjectStore, head: string, base: string, limit: number): Promise<boolean> {
   const seen = new Set<string>([head]);
   const queue: string[] = [head];
   let found = false;
@@ -873,10 +1034,10 @@ async function descendsFrom(store: ObjectStore, head: string, base: string): Pro
       continue;
     }
     for (const parent of parseCommit(await store.object(oid, 'commit')).parents) {
-      if (!seen.has(parent)) {
-        seen.add(parent);
-        queue.push(parent);
-      }
+      if (seen.has(parent)) continue;
+      if (seen.size >= limit) throw new Error(`the history from the run branch names more than ${String(limit)} commits`);
+      seen.add(parent);
+      queue.push(parent);
     }
   }
   return found;
@@ -884,16 +1045,24 @@ async function descendsFrom(store: ObjectStore, head: string, base: string): Pro
 
 /**
  * The full tree of a commit, path (raw bytes, latin1-decoded) -> canonical
- * mode and blob id, read from verified trees. A submodule (gitlink) or a name
- * git could not check out is `unsupported_tree`.
+ * mode and blob id, read from verified trees; an empty subtree is a path of
+ * its own ('special'), since a pushed tree carries it. A submodule (gitlink), a
+ * name git could not check out, or more than `limit` entries counted path by
+ * path (a subtree named twice counts twice, and the count is checked before
+ * anything is queued or kept) is `unsupported_tree`.
  */
-async function commitTree(store: ObjectStore, commit: string): Promise<WorktreeResult<ReadonlyMap<string, TreeEntry>>> {
-  const found = new Map<string, TreeEntry>();
+async function commitTree(store: ObjectStore, commit: string, limit: number): Promise<WorktreeResult<ReadonlyMap<string, DiskEntry>>> {
+  const found = new Map<string, DiskEntry>();
   const pending: [string, string][] = [[parseCommit(await store.object(commit, 'commit')).tree, '']];
+  let counted = 0;
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
     const [oid, prefix] = next;
     const names = new Set<string>();
-    for (const entry of parseTree(await store.object(oid, 'tree'))) {
+    const entries = parseTree(await store.object(oid, 'tree'));
+    if (entries.length === 0 && prefix !== '') found.set(prefix, 'special');
+    for (const entry of entries) {
+      counted += 1;
+      if (counted > limit) return refuse('unsupported_tree', `the head tree holds more than ${String(limit)} entries, counted path by path`);
       const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
       if (entry.name === '' || entry.name === '.' || entry.name === '..' || entry.name.includes('/') || names.has(entry.name)) {
         return refuse('unsupported_tree', `the head tree holds an entry git cannot check out under ${utf8Path(prefix === '' ? '.' : prefix)}`);
@@ -953,9 +1122,9 @@ type DiskEntry = TreeEntry | 'special';
  * text, a file is opened `O_NOFOLLOW | O_NONBLOCK` and must be the file `lstat`
  * saw, and a directory must still be that directory, at its own real path,
  * once listed. `root` must be the directory `identity` names, when one is
- * given. A change caught while reading throws.
+ * given. A change caught while reading, or more than `limit` entries, throws.
  */
-async function readWorktree(root: string, identity: Identity | null): Promise<Map<string, DiskEntry>> {
+async function readWorktree(root: string, identity: Identity | null, limit: number): Promise<Map<string, DiskEntry>> {
   const found = new Map<string, DiskEntry>();
   const separator = Buffer.from('/', 'latin1');
   let count = 0;
@@ -968,7 +1137,7 @@ async function readWorktree(root: string, identity: Identity | null): Promise<Ma
     }
     for (const raw of names) {
       count += 1;
-      if (count > MAX_DISK_ENTRIES) throw new Error(`more than ${String(MAX_DISK_ENTRIES)} entries are on disk`);
+      if (count > limit) throw new Error(`more than ${String(limit)} entries are on disk`);
       const name = raw.toString('latin1');
       if (prefix === '' && name === '.git') continue;
       const path = prefix === '' ? name : `${prefix}/${name}`;
