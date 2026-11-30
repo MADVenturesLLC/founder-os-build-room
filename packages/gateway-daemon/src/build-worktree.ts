@@ -91,13 +91,22 @@
  * running the Builder in the worktree, and wiring `writersStopped` to it, is
  * step 4.
  *
- * REMOVAL deletes both directories and changes no permission it does not have
- * to: only when a deletion is refused does it give a directory the Gateway's
- * user owns its owner's read, write and search bits back, adding nothing for
- * the group or others, and it touches no directory another user owns. Removing
- * what the builder user owns, once the act on the PC creates that user, is
- * step 4's to provide; until then such a worktree is `left_behind`, held and
- * stopped.
+ * REMOVAL runs, as the inspection does, only while no Builder process can
+ * write (`writersStopped`); asked while one can, it refuses and changes
+ * nothing. It deletes both directories and changes no permission it does not
+ * have to: only when a deletion is refused does it give a directory the
+ * Gateway's user owns its owner's read, write and search bits back, adding
+ * nothing for the group or others, and it touches no directory another user
+ * owns. That repair works through a descriptor, never a path: each directory
+ * is opened without following a link, its type and owner are read from that
+ * descriptor, and its mode is changed through it, so the directory checked is
+ * the one changed. A directory it cannot open that way (a link, or one its
+ * owner cannot read) is left as it is, and its removal then fails as
+ * `left_behind`. Like the inspection's walk, it reaches each directory by its
+ * path from the worktree's root, so it relies on `writersStopped` for the
+ * directories above. Removing what the builder user owns, once the act on the
+ * PC creates that user, is step 4's to provide; until then such a worktree is
+ * `left_behind`, held and stopped.
  *
  * IN MEMORY, as the room worker is. A daemon restart loses what it holds; a
  * directory left on disk then makes `prepare` refuse that runtime room
@@ -108,7 +117,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
-import { chmod, lstat, mkdir, open, opendir, readdir, readlink, realpath, rm, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, open, opendir, readdir, readlink, realpath, rm, rmdir, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { isCanonicalUuid, isValidLifecycleRoomId, isValidRuntimeRoomId } from '../../gateway-protocol/src/index.js';
 import {
@@ -411,6 +420,9 @@ export class BuildWorktreeManager {
     if (worktree.busy) return refuse('worktree_busy', 'another call on this worktree is running');
     worktree.busy = true;
     try {
+      if (!(await this.quiet(worktree.runtimeRoomId))) {
+        return refuse('writers_active', 'a Builder process may still write in the worktree; it is removed only once none can');
+      }
       try {
         await removeTree(worktree.directory);
         await removeTree(worktree.repository);
@@ -817,15 +829,29 @@ async function removeTree(path: string): Promise<void> {
 
 /**
  * Give every directory under `path` (itself included) that the Gateway's user
- * owns the owner bits rwx it lacks, and nothing else. Links are not followed.
+ * owns the owner bits rwx it lacks, and nothing else. Each directory is opened
+ * without following a link, and its type, owner and mode are read and changed
+ * through that descriptor, so the directory checked is the directory changed.
+ * One that cannot be opened so (a link, a file, or a directory its owner cannot
+ * read) is left as it is.
  */
 export async function restoreOwnerAccess(path: string): Promise<void> {
   const uid = process.getuid?.();
   const separator = Buffer.from('/', 'latin1');
   const visit = async (directory: Buffer): Promise<void> => {
-    const info = await lstat(directory).catch(() => null);
-    if (info === null || !info.isDirectory()) return;
-    if (uid !== undefined && info.uid === uid && (info.mode & 0o700) !== 0o700) await chmod(directory, (info.mode & 0o7777) | 0o700);
+    let handle: FileHandle;
+    try {
+      handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch {
+      return;
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isDirectory()) return;
+      if (uid !== undefined && info.uid === uid && (info.mode & 0o700) !== 0o700) await handle.chmod((info.mode & 0o7777) | 0o700);
+    } finally {
+      await handle.close();
+    }
     let names: Buffer[];
     try {
       names = await readdir(directory, { encoding: 'buffer' });

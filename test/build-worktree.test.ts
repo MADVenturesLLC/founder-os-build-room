@@ -57,11 +57,15 @@
  *     stops nothing), and it stops the build when the answer after the read
  *     is not yes; no write and no removal is allowed while it runs;
  *   - a refused write stops the build;
- *   - removing a worktree takes its writer, removes the worktree and its
- *     repository, a directory its owner cannot write included, and frees the
- *     runtime room; giving a directory its access back adds only its owner's
- *     bits, never the group's or others', and follows no link; the room
- *     worker's `isBound` can be the binding source.
+ *   - removing a worktree takes its writer, runs only while no Builder process
+ *     can write (asked otherwise, it removes nothing and stops nothing),
+ *     removes the worktree and its repository, a directory its owner cannot
+ *     write included, and frees the runtime room; giving a directory its
+ *     access back adds only its owner's bits, never the group's or others',
+ *     and follows no link, at the top or below; the room worker's `isBound`
+ *     can be the binding source. The repair's descriptor use guards against a
+ *     directory swapped for a link between its check and its change, a race
+ *     no fixture triggers;
  */
 
 import { after, describe, it } from 'node:test';
@@ -824,6 +828,19 @@ describe('build-worktree · removal and the binding source', () => {
     assert.ok(second.ok, 'the freed room can have a new worktree');
   });
 
+  it('removes nothing while a Builder process may write, and stops nothing', async () => {
+    let quiet = false;
+    const s = setup({ deps: { writersStopped: () => quiet } });
+    const handle = await prepared(s);
+    const refused = await s.manager.remove(handle);
+    assert.equal(!refused.ok && refused.refusal, 'writers_active');
+    assert.deepEqual(entries(s.parent), [handle.runtimeRoomId, `${handle.runtimeRoomId}${REPOSITORY_SUFFIX}`]);
+    assert.equal(s.manager.stoppedReason(handle.runtimeRoomId), null);
+    quiet = true;
+    assert.ok((await s.manager.remove(handle)).ok);
+    assert.deepEqual(entries(s.parent), []);
+  });
+
   it('removes a directory its owner cannot write, leaving nothing', async () => {
     const s = setup();
     const handle = await prepared(s);
@@ -846,11 +863,14 @@ describe('build-worktree · removal and the binding source', () => {
     writeFileSync(join(tree, 'b', 'file'), 'x');
     chmodSync(join(tree, 'b', 'file'), 0o444);
     symlinkSync(outside, join(tree, 'link'));
+    symlinkSync(outside, join(root, 'top-link'));
     chmodSync(join(tree, 'a', 'deep'), 0o500);
     chmodSync(join(tree, 'a'), 0o500);
     chmodSync(join(tree, 'b'), 0o550);
     chmodSync(join(tree, 'c'), 0o505);
     chmodSync(outside, 0o500);
+    await restoreOwnerAccess(join(root, 'top-link'));
+    assert.equal(statSync(outside).mode & 0o7777, 0o500, 'a link given as the top is not followed');
     await restoreOwnerAccess(tree);
     const mode = (path: string) => statSync(path).mode & 0o7777;
     assert.equal(mode(join(tree, 'a')), 0o700);
