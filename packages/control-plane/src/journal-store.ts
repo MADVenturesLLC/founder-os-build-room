@@ -132,23 +132,26 @@ import {
   deriveCommandState,
   encodeBindingRecordRow,
   encodeCommandEventRowV2,
-  encodeDecisionRecordRow,
+  encodeDecisionRecordRowV2,
   envelopeDigest,
   isCanonicalRecordedAt,
+  isT7DecisionEvent,
   isCanonicalSeq,
   journalRowSpec,
   normalizeForJournal,
   t7ChainDefect,
   type BindingRecordRow,
   type BoundEntry,
+  type ChainEntry,
   type CommandEventRow,
   type CommandEventType,
-  type DecisionRecordRow,
+  type DecisionRecordRowV2,
   type DecodedJournalRow,
   type DerivedCommandState,
   type GovernedCommandRequest,
   type LifecycleEventRef,
 } from '../../journal/src/index.js';
+import { T6_PAYLOAD_MEMBER, answers, isT6Event, readT6Payload } from './t6-t7-events.js';
 
 const EVENT_TYPE_JOURNALED = 'journaled' as const;
 
@@ -227,11 +230,16 @@ export type LaterCommandEvent = Omit<CommandEventRow, 'seq' | 'recordedAt' | 'ev
 };
 
 /**
- * A Founder decision record. `commandId` is the planner command whose plan
- * it decides (Founder direction "GO", 2026-10-15, Q3): it fills the row's
- * `command_id` column and is not part of the row's bytes.
+ * A Founder decision record, written under spec (d) version 2 (`BRJ:d:2`)
+ * whatever its event: a chain's decision rows move to version 2 once and never
+ * back (journal ruling C5), so from the first T7 act every decision row,
+ * T4, T5 and T22 included, must be version 2, and this store writes no other.
+ * `commandId` fills the row's `command_id` column and is not part of the
+ * row's bytes: on a plan decision the planner command whose plan it decides
+ * (Founder direction "GO", 2026-10-15, Q3); on a T7 act the Builder command
+ * the T6 request it answers names (T7-COMMAND-ID B1).
  */
-export type DecisionInput = Omit<DecisionRecordRow, 'seq' | 'recordedAt' | 'actorId'> & {
+export type DecisionInput = Omit<DecisionRecordRowV2, 'seq' | 'recordedAt' | 'actorId'> & {
   readonly commandId: string;
 };
 
@@ -696,11 +704,12 @@ export class JournalStore {
   private decisionRow(decision: DecisionInput): PreparedDecision {
     const { commandId, ...rest } = decision;
     if (typeof commandId !== 'string' || !commandId.startsWith(COMMAND_ID_PREFIX) || commandId === COMMAND_ID_PREFIX) {
-      throw new RangeError(`a decision is bound to a planner command in the ${COMMAND_ID_PREFIX} namespace`);
+      throw new RangeError(`a decision is bound to a planner or Builder command in the ${COMMAND_ID_PREFIX} namespace`);
     }
-    const row: Omit<DecisionRecordRow, 'seq'> = {
+    const row: Omit<DecisionRecordRowV2, 'seq'> = {
       ...rest,
       lifecycleEventRef: { ...rest.lifecycleEventRef },
+      ...(rest.requestRef === undefined ? {} : { requestRef: { ...rest.requestRef } }),
       actorId: DECISION_ACTOR,
       recordedAt: canonicalRecordedAt(this.now()),
     };
@@ -710,11 +719,12 @@ export class JournalStore {
         row.authorizationRef,
         row.lifecycleEventRef.roomId,
         row.lifecycleEventRef.eventId,
+        ...(row.requestRef === undefined ? [] : [row.requestRef.roomId, row.requestRef.eventId]),
       ])
     ) {
       throw new JournalCredentialMaterialError();
     }
-    encodeDecisionRecordRow({ ...row, seq: '1' });
+    encodeDecisionRecordRowV2({ ...row, seq: '1' });
     return { commandId, row };
   }
 
@@ -777,10 +787,21 @@ export class JournalStore {
       recordClass: RECORD_CLASS_DECISION,
       commandId,
       eventType: row.decision,
-      encodeAt: (seq) => encodeDecisionRecordRow({ ...row, seq }),
+      encodeAt: (seq) => encodeDecisionRecordRowV2({ ...row, seq }),
       check: async () => {
         await requireLifecycleEvent(client, row.lifecycleEventRef, row);
-        requireSound(commandId, await readBound(client, commandId));
+        if (isT7DecisionEvent(row.decision)) await requireT6Request(client, row, commandId);
+        const entries = await readBound(client, commandId);
+        requireSound(commandId, entries);
+        if (isT7DecisionEvent(row.decision)) {
+          // One act per request (C7), and the act's Builder command journaled
+          // for its room (T7-COMMAND-ID B1), over the rows bound to that
+          // command: every act answering a request that arose in it is bound
+          // to it, so a second act for one request is among them. The
+          // chain-wide pass of verify() stays the after-the-fact check.
+          const defect = t7ChainDefect(entries.map((e): ChainEntry => ({ seq: e.seq, commandId: e.commandId, decoded: e.decoded })));
+          if (defect !== null) throw new JournalSequenceError(commandId, defect.reason);
+        }
       },
     });
   }
@@ -984,7 +1005,7 @@ interface AppendPlan {
 
 interface PreparedDecision {
   readonly commandId: string;
-  readonly row: Omit<DecisionRecordRow, 'seq'>;
+  readonly row: Omit<DecisionRecordRowV2, 'seq'>;
 }
 
 interface PreparedBinding {
@@ -1450,7 +1471,7 @@ const LIFECYCLE_SQL = `SELECT event, outcome, from_state, (xmin = pg_current_xac
 async function requireLifecycleEvent(
   client: PoolClient,
   ref: { readonly roomId: string; readonly eventId: string },
-  decision: Omit<DecisionRecordRow, 'seq'> | null,
+  decision: Omit<DecisionRecordRowV2, 'seq'> | null,
   binding: Omit<BindingRecordRow, 'seq'> | null = null,
 ): Promise<void> {
   if (!UUID_PATTERN.test(ref.roomId)) {
@@ -1497,6 +1518,45 @@ async function requireLifecycleEvent(
   }
   if (event.this_transaction !== true) {
     throw new JournalLifecycleReferenceError('the lifecycle event was not written by this transaction');
+  }
+}
+
+const T6_REQUEST_SQL = `SELECT event, outcome, from_state, payload->'${T6_PAYLOAD_MEMBER}' AS t6
+  FROM public.build_room_events WHERE room_id = $1::uuid AND event_id = $2`;
+
+/**
+ * A T7 act's request, as the lifecycle log holds it: a committed T6
+ * transition of the act's own room, fired from BUILDING, whose event the act
+ * answers, whose stored subject digest is the act's `subject_digest`, and
+ * whose Builder command is the one the act's `command_id` column names
+ * (journal ruling C5, C6; T7-COMMAND-ID B1). The T7 path takes both from that
+ * entry; this is the store's own check that they still agree when the row is
+ * written, so a row naming another request, digest or command is refused
+ * before it commits.
+ */
+async function requireT6Request(client: PoolClient, row: Omit<DecisionRecordRowV2, 'seq'>, commandId: string): Promise<void> {
+  const ref = row.requestRef;
+  if (ref === undefined) throw new JournalLifecycleReferenceError('a T7 act names the T6 request it answers');
+  if (!UUID_PATTERN.test(ref.roomId)) throw new JournalLifecycleReferenceError('request_ref.room_id is not a room identifier');
+  const { rows } = await client.query<{ event: string; outcome: string; from_state: string | null; t6: unknown }>(T6_REQUEST_SQL, [
+    ref.roomId,
+    ref.eventId,
+  ]);
+  const request = rows[0];
+  if (request === undefined) throw new JournalLifecycleReferenceError('no such T6 request');
+  if (request.outcome !== 'transition' || !isT6Event(request.event) || request.from_state !== 'BUILDING') {
+    throw new JournalLifecycleReferenceError('the request is not a committed T6 transition from BUILDING');
+  }
+  if (!isT7DecisionEvent(row.decision) || !answers(row.decision, request.event)) {
+    throw new JournalLifecycleReferenceError(`${row.decision} does not answer ${request.event}`);
+  }
+  const payload = readT6Payload(request.t6);
+  if (payload === null) throw new JournalLifecycleReferenceError('the T6 request carries no readable typed subject');
+  if (payload.subjectDigest !== row.subjectDigest) {
+    throw new JournalLifecycleReferenceError('subject_digest is not the digest the T6 request recorded');
+  }
+  if (payload.builderCommandId !== commandId) {
+    throw new JournalLifecycleReferenceError('command_id is not the Builder command the T6 request names');
   }
 }
 

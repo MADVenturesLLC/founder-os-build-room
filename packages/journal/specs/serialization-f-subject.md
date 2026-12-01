@@ -48,7 +48,10 @@ all:
   otherwise the subject carries the fixed text
   `[withheld: credential material]` in its place (`withholdSubject`; each
   path on its own). The Founder is never shown part of a command, nor any
-  part of a secret: a command whose text is withheld is one to deny;
+  part of a secret in a shape `redactText` recognises: a command whose text
+  is withheld is one to deny. A secret in a shape `redactText` does not
+  recognise is carried as given; withholding is exactly as strong as
+  `redactText`'s recognition, and no stronger;
 - the Founder's answer is never altered: an answer `redactText` would
   change is refused, and the act with it;
 - the encoders refuse any free-text value `redactText` would change, so no

@@ -187,6 +187,8 @@ const MIGRATIONS = 'packages/control-plane/src/migrations.ts';
 const GATEWAY_ROOM_STATE = 'packages/control-plane/src/gateway/room-state.ts';
 const PLAN_STORE = 'packages/control-plane/src/plan-store.ts';
 const PLANNER_LOOP = 'packages/control-plane/src/planner-loop.ts';
+const T6_REQUEST = 'packages/control-plane/src/t6-request.ts';
+const T7_ACT = 'packages/control-plane/src/t7-act.ts';
 
 type WriterRule =
   | 'appendRecorded'
@@ -1246,12 +1248,15 @@ const EXPECTED: Tallies = {
     [at(JOURNAL_STORE, 'JournalStore.appendWithin')]: '0/2',
     [at(JOURNAL_STORE, 'LIFECYCLE_SQL')]: '0/1',
     [at(JOURNAL_STORE, 'PAGE_SQL')]: '0/1',
+    // Step 3: a T7 row's T6 request, read back when the row is written.
+    [at(JOURNAL_STORE, 'T6_REQUEST_SQL')]: '0/1',
     // Where each read constant is run.
     [at(JOURNAL_STORE, 'bindingRecordedFor')]: '0/1',
     [at(JOURNAL_STORE, 'builderCommandJournaledFor')]: '0/1',
     [at(JOURNAL_STORE, 'readBound')]: '0/1',
     [at(JOURNAL_STORE, 'requireLifecycleEvent')]: '0/1',
     [at(JOURNAL_STORE, 'requireNamesBinding')]: '0/1',
+    [at(JOURNAL_STORE, 'requireT6Request')]: '0/1',
     [at(JOURNAL_STORE, 'scanChain')]: '0/1',
     [at(MIGRATIONS, 'MIGRATIONS')]: '0/44',
     [at(PLAN_STORE, 'LIFECYCLE_SQL')]: '0/1',
@@ -1262,6 +1267,9 @@ const EXPECTED: Tallies = {
     [at(LIFECYCLE_STORE, 'PostgresLedgerStore.exportRoom')]: '0/1',
     [at(LIFECYCLE_STORE, 'insertEvent')]: '0/1',
     [at(LIFECYCLE_STORE, 'replay')]: '0/1',
+    // Step 3: the open T6 request's stored payload, read by the T7 act and its read route.
+    [at(T7_ACT, 'T6_PAYLOAD_SQL')]: '0/1',
+    [at(T7_ACT, 'readOpenPayload')]: '0/1',
   },
   // The journal store's routine call, where it is written and where it is
   // run, and the routine's own body in migration 0006.
@@ -1297,7 +1305,8 @@ const EXPECTED_CONTENT: Record<string, string> = {
   [at(JOURNAL_STORE, 'JournalStore.appendBindingRow')]: '871082eb97ab56a9',
   [at(JOURNAL_STORE, 'JournalStore.appendCommandEvent')]: 'a415b2c7ed665075',
   [at(JOURNAL_STORE, 'JournalStore.appendCommandRow')]: 'ea3bb1244aef181f',
-  [at(JOURNAL_STORE, 'JournalStore.appendDecisionRow')]: 'b8e41daba8c8900e',
+  // Step 3: every decision row is BRJ:d:2, and a T7 row is checked against its T6 request and one-act-per-request.
+  [at(JOURNAL_STORE, 'JournalStore.appendDecisionRow')]: '955d0b5958cfcd12',
   [at(JOURNAL_STORE, 'JournalStore.appendJournaled')]: 'b59f0e518d5f2735',
   [at(JOURNAL_STORE, 'JournalStore.appendWithin')]: '760e58d1a0e1fb0b',
   [at(JOURNAL_STORE, 'JournalStore.inTransaction')]: '75a2b228b3da5764',
@@ -1313,11 +1322,14 @@ const EXPECTED_CONTENT: Record<string, string> = {
   [at(JOURNAL_STORE, 'JOURNALED_SQL')]: 'aa12fdf2104f7709',
   [at(JOURNAL_STORE, 'LIFECYCLE_SQL')]: '5801a4f652d3e328',
   [at(JOURNAL_STORE, 'PAGE_SQL')]: 'bdc8d686b578c3bd',
+  [at(JOURNAL_STORE, 'T6_REQUEST_SQL')]: '003a003689d64ba7',
   [at(JOURNAL_STORE, 'bindingRecordedFor')]: '799f8534c40142c3',
   [at(JOURNAL_STORE, 'builderCommandJournaledFor')]: '77beb3649854a3ae',
   [at(JOURNAL_STORE, 'readBound')]: '34bdfdea8e0ec85e',
-  [at(JOURNAL_STORE, 'requireLifecycleEvent')]: 'd4f38c406e2b19c4',
+  // Step 3: the decision it checks is typed as a BRJ:d:2 row; its checks are unchanged.
+  [at(JOURNAL_STORE, 'requireLifecycleEvent')]: '8042c826136eb18a',
   [at(JOURNAL_STORE, 'requireNamesBinding')]: '9ac0beafdba396bb',
+  [at(JOURNAL_STORE, 'requireT6Request')]: 'fdda856b0b1411db',
   // Step 3 (FOUNDER-ACT-20261201-BR-PHASE5-STEP3): verify() also runs the decision
   // spec order and the T7 chain rules after the binding pass; it writes nothing.
   [at(JOURNAL_STORE, 'scanChain')]: '0df518a72824f525',
@@ -1328,12 +1340,16 @@ const EXPECTED_CONTENT: Record<string, string> = {
   [at(PLANNER_LOOP, 'roundInputs')]: 'cf566330264c43e7',
   [at(LIFECYCLE_STORE, 'PostgresLedgerStore.exportRoom')]: '2c50ee3ad62cce66',
   [at(LIFECYCLE_STORE, 'replay')]: '52538116c8796830',
+  [at(T7_ACT, 'T6_PAYLOAD_SQL')]: 'dd164682a51b4ed7',
+  [at(T7_ACT, 'readOpenPayload')]: '60460934e5a0ba3c',
 };
 
 const INVENTORY: Record<InventoryRule, string[]> = {
   builderKind: [
     JOURNAL_STORE,
     GOVERNED_PATH,
+    // Step 3: a T6 request names its Builder command, which must be one (C3); it reads, never journals.
+    T6_REQUEST,
     'packages/journal/src/binding-row.ts',
     'packages/journal/src/index.ts',
     'packages/journal/src/sequence.ts',

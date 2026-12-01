@@ -82,6 +82,8 @@ export const RUNTIME_ROLE_EXCLUDED: Readonly<Record<string, string>> = {
     'uses no database: its storage suffix marks the proof-runtime gate (Bun worker over a supervised transport), not a data-access identity',
   'runtime-room-binding':
     'already drives the room binding end to end on a genuine br_app_runtime login on its own owned instance — the runtime_room.bound lifecycle row, the first Builder command and the binding record in one transaction, every refusal, the unique-index backstop and the real leader fence — and destroys that instance at teardown',
+  't6-t7':
+    'already drives T6 requests and the Founder\'s T7 acts end to end on a genuine br_app_runtime login on its own owned instance — the bound room, every request type and act, every refusal, the journal store\'s write-time check and the fenced HTTP routes — and destroys that instance at teardown',
   'schema-preflight':
     'builds role fixtures (forbidden attributes, memberships) and runs the audit against them; role management is its subject. Its schema cases and its passing control already connect as br_app_runtime in every run, and runtime-role-boot covers the audit on the real runtime login',
   'worker-supervisor.prereq-c':

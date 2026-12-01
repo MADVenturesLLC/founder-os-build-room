@@ -34,6 +34,7 @@ import { JournalStore } from './journal-store.js';
 import { PlanStore } from './plan-store.js';
 import { planDecisionRouter } from './plan-decision.js';
 import { planReadRouter } from './plan-read.js';
+import { t7ActRouter } from './t7-act.js';
 import { countedRunRouter } from './counted-run.js';
 import { FounderGoalRefusedError, prepareFounderGoal } from './founder-goal.js';
 import { PostgresLedgerStore, RoomNotFoundError } from './store.js';
@@ -375,6 +376,24 @@ export function createServer(deps: ServerDeps): Express {
    * read only. Deciding stays behind the adjudication token above.
    */
   app.use(planReadRouter({ ledger: store, plans: deps.planReader ?? new PlanStore(pool), requireToken }));
+  /*
+   * The Founder's T7 acts on a room's open T6 request (journal ruling C5 to
+   * C7, E1): behind the ruled `PHASE3_ADJUDICATION_TOKEN` and nothing else,
+   * refused outright when it is unset. The act and its decision record commit
+   * together in the room's fenced append transaction. The open request, to
+   * read before deciding on it, is behind the API token and writes nothing.
+   */
+  app.use(
+    t7ActRouter({
+      ledger: store,
+      journal: deps.decisionJournal ?? journal,
+      requireAdjudicationToken:
+        config.phase3AdjudicationToken === null ? null : tokenGuard(config.phase3AdjudicationToken),
+      requireLeader: deps.gateway.leadership.requireLeader(),
+      requireToken,
+      reader: { loadRoom: (roomId) => store.loadRoom(roomId), payloads: pool },
+    }),
+  );
   /*
    * The counted-run routes (run-unit Q9): behind the counted-run token and
    * nothing else, never the adjudication token (the Founder's §9 answer),
