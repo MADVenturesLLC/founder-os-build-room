@@ -20,6 +20,7 @@ import {
   boundDecisionDefect,
   chainHash,
   commandSpecOrderDefect,
+  containsCredentialMaterial,
   decisionSpecOrderDefect,
   decodeDecisionRecordRow,
   decodeDecisionRecordRowV2,
@@ -30,8 +31,10 @@ import {
   encodeTypedSubject,
   journalRowSpec,
   redactAnswer,
+  redactArgv,
   redactCommandLine,
   redactSubject,
+  redactText,
   subjectDigest,
   t7ChainDefect,
   textContainsCredentialMaterial,
@@ -214,6 +217,70 @@ describe('journal-t7 · spec (f) subjects and answers', () => {
     assert.throws(() => encodeTypedSubject({ ...subject(5), tokensSpent: '01' } as TypedSubject), /not canonical/);
     assert.throws(() => encodeTypedSubject({ ...subject(5), tokenCeiling: '0' } as TypedSubject), /at least 1/);
     assert.throws(() => encodeTypedSubject({ ...subject(0), commandId: ' ' } as TypedSubject), /command_id must be non-empty/);
+  });
+});
+
+describe('journal-t7 · a secret-bearing flag value never reaches the bytes (Tier-2 P2 at 630bbd3)', () => {
+  const VALUE = 'fixture-value';
+  const flagged = [
+    `--password ${VALUE}`,
+    `--password  ${VALUE}`,
+    `--password\t${VALUE}`,
+    `--password \n ${VALUE}`,
+    `--password=${VALUE}`,
+    `run --token  ${VALUE} --verbose`,
+    `--api-key ${VALUE}`,
+    `-secret ${VALUE}`,
+  ];
+
+  it('refuses each raw form at the encoders', () => {
+    for (const text of flagged) {
+      assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text }), /credential-shaped/, JSON.stringify(text));
+      assert.throws(() => encodeTypedSubject({ ...subject(2), commandText: text } as TypedSubject), /credential-shaped/, JSON.stringify(text));
+      assert.throws(() => encodeTypedSubject({ ...subject(0), summary: text } as TypedSubject), /credential-shaped/, JSON.stringify(text));
+    }
+  });
+
+  it('redacts each through the constructors, whatever whitespace separates flag and value', () => {
+    for (const text of flagged) {
+      const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text });
+      assert.ok(!answer.text.includes(VALUE), JSON.stringify(answer.text));
+      assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(VALUE));
+      const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+      assert.ok(!Buffer.from(encodeTypedSubject(shell)).toString('latin1').includes(VALUE));
+    }
+  });
+
+  it('accepts whatever redaction returns, so redacting first never refuses (a battery)', () => {
+    const battery = [
+      ...flagged,
+      `GITHUB_TOKEN=${PAT}  npm  publish`,
+      `echo Bearer ${'A'.repeat(40)}`,
+      `curl -H "token:${PAT}"`,
+      '--password',
+      '--password -x',
+      '--password [REDACTED]',
+      'nothing secret here,  with  doubled  spaces',
+      '',
+      '   ',
+      `a\t\t--token\t\t${VALUE}\t\tb`,
+    ];
+    for (const text of battery) {
+      const once = redactText(text);
+      assert.equal(textContainsCredentialMaterial(once), false, JSON.stringify(text));
+      assert.equal(once, redactText(text), 'deterministic');
+      assert.ok(!once.includes(VALUE) && !once.includes(PAT), JSON.stringify(once));
+    }
+  });
+
+  it('keeps the whitespace of a value it redacts', () => {
+    assert.equal(redactText(`a  --password\t${VALUE}   b`), 'a  --password\t[REDACTED]   b');
+    assert.equal(redactText('npm  run   build'), 'npm  run   build');
+  });
+
+  it('leaves the argv redaction and guard as they were', () => {
+    assert.deepEqual(redactArgv(['--password', '', VALUE]), ['--password', '[REDACTED]', VALUE]);
+    assert.equal(containsCredentialMaterial([`--password ${VALUE}`]), false);
   });
 });
 

@@ -308,15 +308,33 @@ export function redactArgv(argv: readonly string[]): string[] {
  * C2). Two passes, both deterministic, so a Gateway and the control plane
  * that redact one value reach one digest:
  *
- * 1. split on single spaces and redact as `redactArgv` does (a secret env
- *    binding's value, the value after a secret-bearing flag, credential
- *    shapes within each word), joining on single spaces again, so the
- *    spacing the value had is kept;
- * 2. redact the joined value as one string, so a shape that spans a space,
- *    such as `Bearer <value>`, is caught as a whole.
+ * 1. split the value into words at every run of whitespace, keeping each
+ *    run as it was, and redact the words as `redactArgv` redacts an argv (a
+ *    secret env binding's value, the word after a secret-bearing flag or the
+ *    value of one written inline, credential shapes within each word); the
+ *    whitespace between two words is never itself a word, so the word after
+ *    a flag is the next word whatever spacing separates them;
+ * 2. redact the rejoined value as one string, so a shape that spans
+ *    whitespace, such as `Bearer <value>`, is caught as a whole.
  */
 export function redactText(value: string): string {
-  return redactString(redactArgv(value.split(' ')).join(' '));
+  const parts = value.split(/(\s+)/);
+  const at: number[] = [];
+  const words: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    if (parts[i] !== '') {
+      at.push(i);
+      words.push(parts[i] as string);
+    }
+  }
+  const redacted = redactArgv(words);
+  if (redacted.length !== words.length) {
+    throw new Error('redactArgv returned a different number of words than it was given');
+  }
+  redacted.forEach((word, k) => {
+    parts[at[k] as number] = word;
+  });
+  return redactString(parts.join(''));
 }
 
 /** A command line, redacted as `redactText` redacts free text. */
@@ -325,18 +343,27 @@ export function redactCommandLine(line: string): string {
 }
 
 /**
- * True when free text still carries credential material: a credential shape
- * anywhere in the value as one string (markers removed), or a word of it,
- * split on single spaces, that is a secret env binding whose value survived.
- * `containsCredentialMaterial` reads each value as one argv element, so on
- * a whole line that begins with a binding it would take the rest of the line
- * for the binding's value; this reads the binding per word.
+ * True when free text still carries credential material, read as
+ * `redactText` reads it: a credential shape anywhere in the value as one
+ * string (markers removed); a word, the words split at runs of whitespace,
+ * that `containsCredentialMaterial` flags (a credential shape, or a secret
+ * env binding whose value survived); a secret-bearing flag written inline
+ * whose value survived; or a secret-bearing flag followed by a word that
+ * `redactArgv` would take as its value (one not starting with `-`) and that
+ * survived. `redactText`'s output never satisfies any of these, so redacting
+ * first always yields text this accepts.
  */
 export function textContainsCredentialMaterial(value: string): boolean {
   if (guardStillFinds(value)) return true;
-  for (const word of value.split(' ')) {
-    for (const key of SECRET_ENV_KEYS) {
-      if (word.startsWith(`${key}=`) && withoutMarkers(word.slice(key.length + 1)).length > 0) return true;
+  const words = value.split(/\s+/).filter((word) => word !== '');
+  if (containsCredentialMaterial(words)) return true;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i] as string;
+    const inline = SECRET_BEARING_FLAG_INLINE.exec(word);
+    if (inline && withoutMarkers(word.slice(inline[0].length)).length > 0) return true;
+    const next = words[i + 1];
+    if (SECRET_BEARING_FLAG.test(word) && next !== undefined && !next.startsWith('-') && withoutMarkers(next).length > 0) {
+      return true;
     }
   }
   return false;

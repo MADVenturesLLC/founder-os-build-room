@@ -57,7 +57,8 @@ export type DecisionReason = (typeof DECISION_REASONS)[number];
 
 /**
  * The two kinds of action a command subject holds for the Founder
- * (FOUNDER-ACT-20261201-BR-PHASE5-STEP3-AMENDMENT-1 B2(b)): a shell command
+ * (FOUNDER-ACT-20261201-BR-PHASE5-STEP3-AMENDMENT-1 B2(b), signed
+ * 2026-12-01, signed copy SHA-256 9abaab1c…936e): a shell command
  * the consumed `classifyCommand` sorts as `write`, `git`, `network` or
  * `shell`, and a network call to an allowlisted destination.
  */

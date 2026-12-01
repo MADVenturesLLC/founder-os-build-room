@@ -35,15 +35,30 @@ covers it through the T7 act that answers it, whose row carries
 
 Every free-text field (`summary`, each of `paths`, `command_text`,
 `destination`, the answer's `text`) is redacted before its bytes are
-formed (§13 C2), by `redactText` in `packages/journal/src/redact.ts`: the
-value split on single spaces and redacted as `redactArgv` redacts an argv
-(secret env bindings, the value after a secret-bearing flag, credential
-shapes), joined on single spaces again so its spacing is kept, then
-redacted as one string, so a credential shape that spans a space is
-caught whole. The function is deterministic, so the Gateway and the
-control plane, redacting one value, reach one digest. The encoder refuses
-any free-text value in which `textContainsCredentialMaterial` still finds
-credential material, so an unredacted value cannot reach the bytes.
+formed (§13 C2), by `redactText` in `packages/journal/src/redact.ts`, in
+two passes:
+
+1. the value is split into words at every run of whitespace, each run kept
+   as it was, and the words are redacted as `redactArgv` redacts an argv:
+   a secret env binding's value, the word after a secret-bearing flag
+   (`--password <value>`, `--token <value>` and the rest of that set) or the
+   value of one written inline (`--password=<value>`), and credential
+   shapes within each word. Whitespace is never itself a word, so the word
+   after a flag is the next word whatever spacing separates them;
+2. the rejoined value is redacted as one string, so a credential shape that
+   spans whitespace, such as `Bearer <value>`, is caught whole.
+
+The function is deterministic, so the Gateway and the control plane,
+redacting one value, reach one digest. The encoder refuses any free-text
+value in which `textContainsCredentialMaterial` still finds credential
+material, read the same way: a credential shape in the whole value; a
+word that `containsCredentialMaterial` flags; a secret-bearing flag
+written inline with a surviving value; or a secret-bearing flag followed
+by a surviving word that `redactArgv` would take as its value. What
+`redactText` returns never trips it, so redacting first always yields
+text the encoder accepts, and an unredacted value cannot reach the bytes.
+A value that begins with `-` after a secret-bearing flag is not taken as
+the flag's value, by either function, as `redactArgv` has never taken it.
 
 ## Byte primitives
 
@@ -92,7 +107,10 @@ form; adding one is a new spec version.
 
 **Command subjects.** A command subject is an action the Gateway's
 classification holds for the Founder
-(FOUNDER-ACT-20261201-BR-PHASE5-STEP3-AMENDMENT-1 B2(b)): a shell command
+(FOUNDER-ACT-20261201-BR-PHASE5-STEP3-AMENDMENT-1 B2(b), signed on
+2026-12-01, SHA-256 of the signed copy
+`9abaab1ca30c14f1dd2d5fc7c030da5c273cbee67ea7c901bed394700364936e`,
+recorded in FounderOS `DEC-20260815-17` by FounderOS pull request 450): a shell command
 the consumed `classifyCommand` sorts as `write`, `git`, `network` or
 `shell`, with its command line; or a network call to an allowlisted
 destination. Allowed and refused actions are not T6 subjects.
