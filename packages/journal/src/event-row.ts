@@ -28,7 +28,7 @@ import {
   requireStringArray,
   stringField,
 } from './bytes.js';
-import { SPEC_ID_D } from './decision-row.js';
+import { SPEC_ID_D, SPEC_ID_D2 } from './decision-row.js';
 import { SPEC_ID_E } from './binding-row.js';
 import {
   encodeEnvelope,
@@ -380,14 +380,15 @@ export function encodeCommandEventRowAs(spec: CommandRowSpec, row: CommandEventR
 
 /**
  * A chain's command rows may move from `BRJ:c:1` to `BRJ:c:2` once and never back.
- * `specs` lists every row's spec id in `seq` order. Decision rows (`BRJ:d:1`) and
- * binding rows (`BRJ:e:1`) are skipped wherever they sit; any other id is refused.
+ * `specs` lists every row's spec id in `seq` order. Decision rows (`BRJ:d:1`,
+ * `BRJ:d:2`) and binding rows (`BRJ:e:1`) are skipped wherever they sit; any
+ * other id is refused. `decisionSpecOrderDefect` holds the decision rows' order.
  * Answers the reason the row at `index` breaks the order, or null.
  */
 export function commandSpecOrderDefect(specs: readonly string[]): string | null {
   let seenV2 = false;
   for (const [index, spec] of specs.entries()) {
-    if (spec === SPEC_ID_D || spec === SPEC_ID_E) continue;
+    if (spec === SPEC_ID_D || spec === SPEC_ID_D2 || spec === SPEC_ID_E) continue;
     if (spec === SPEC_ID_C2) seenV2 = true;
     else if (spec === SPEC_ID_C && seenV2) {
       return `row ${index} is a ${SPEC_ID_C} command row after a ${SPEC_ID_C2} one`;
@@ -436,4 +437,22 @@ function v1Fields(spec: CommandRowSpec, row: CommandEventRow): Uint8Array[] {
     arrayField(TAG_EVIDENCE_REFS, row.evidenceRefs),
     stringField(TAG_RECORDED_AT, row.recordedAt),
   ];
+}
+
+/**
+ * A chain's decision rows may move from `BRJ:d:1` to `BRJ:d:2` once and never
+ * back (contract §6.2, ruled at §13 C5). `specs` lists every row's spec id in
+ * `seq` order; command and binding rows are skipped. Answers the reason the
+ * row at `index` breaks the order, or null. Unknown ids are
+ * `commandSpecOrderDefect`'s to refuse.
+ */
+export function decisionSpecOrderDefect(specs: readonly string[]): string | null {
+  let seenV2 = false;
+  for (const [index, spec] of specs.entries()) {
+    if (spec === SPEC_ID_D2) seenV2 = true;
+    else if (spec === SPEC_ID_D && seenV2) {
+      return `row ${index} is a ${SPEC_ID_D} decision row after a ${SPEC_ID_D2} one`;
+    }
+  }
+  return null;
 }

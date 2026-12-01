@@ -302,6 +302,46 @@ export function redactArgv(argv: readonly string[]): string[] {
   return out;
 }
 
+/**
+ * Redact a free-text value for a journal-bound record — a command line, a
+ * summary, a path, an answer — before its bytes are formed (contract §13
+ * C2). Two passes, both deterministic, so a Gateway and the control plane
+ * that redact one value reach one digest:
+ *
+ * 1. split on single spaces and redact as `redactArgv` does (a secret env
+ *    binding's value, the value after a secret-bearing flag, credential
+ *    shapes within each word), joining on single spaces again, so the
+ *    spacing the value had is kept;
+ * 2. redact the joined value as one string, so a shape that spans a space,
+ *    such as `Bearer <value>`, is caught as a whole.
+ */
+export function redactText(value: string): string {
+  return redactString(redactArgv(value.split(' ')).join(' '));
+}
+
+/** A command line, redacted as `redactText` redacts free text. */
+export function redactCommandLine(line: string): string {
+  return redactText(line);
+}
+
+/**
+ * True when free text still carries credential material: a credential shape
+ * anywhere in the value as one string (markers removed), or a word of it,
+ * split on single spaces, that is a secret env binding whose value survived.
+ * `containsCredentialMaterial` reads each value as one argv element, so on
+ * a whole line that begins with a binding it would take the rest of the line
+ * for the binding's value; this reads the binding per word.
+ */
+export function textContainsCredentialMaterial(value: string): boolean {
+  if (guardStillFinds(value)) return true;
+  for (const word of value.split(' ')) {
+    for (const key of SECRET_ENV_KEYS) {
+      if (word.startsWith(`${key}=`) && withoutMarkers(word.slice(key.length + 1)).length > 0) return true;
+    }
+  }
+  return false;
+}
+
 /** Every redaction marker removed, so detection sees only what survived. */
 function withoutMarkers(value: string): string {
   return value.split(REDACTED).join('');

@@ -16,7 +16,7 @@
  */
 
 import type { CommandEventRow, LifecycleEventRef } from './event-row.js';
-import type { DecisionRecordRow } from './decision-row.js';
+import { isT7DecisionEvent, type DecisionRecordRowV2 } from './decision-row.js';
 import { BUILDER_COMMAND_KIND, type BindingRecordRow } from './binding-row.js';
 import type { DecodedJournalRow } from './decode.js';
 
@@ -141,7 +141,7 @@ export function deriveCommandState(rows: readonly CommandEventRow[]): DerivedCom
 
 export type BoundEntry =
   | { readonly recordClass: 'command'; readonly row: CommandEventRow }
-  | { readonly recordClass: 'decision'; readonly row: DecisionRecordRow }
+  | { readonly recordClass: 'decision'; readonly row: DecisionRecordRowV2 }
   | { readonly recordClass: 'binding'; readonly row: BindingRecordRow };
 
 /**
@@ -156,7 +156,15 @@ export type BoundEntry =
  * - the command's `journaled` row precedes every decision bound to it;
  * - a plan is decided once: at most one of `plan.approved` and
  *   `plan.revision_requested`;
- * - `founder.cancel` is at most once, and nothing is decided after it.
+ * - `founder.cancel` is at most once, and nothing is decided after it;
+ * - a T7 act (`decision.answered`, `command.approved`, `command.denied`,
+ *   `ceiling.raised`) is bound to a Builder command, the one its T6 request
+ *   arose in (FOUNDER-RULING-20261117-BR-T7-COMMAND-ID B1), and does not
+ *   count as deciding a plan (its B2).
+ *
+ * The rules that span commands — one T7 act per request, and nothing
+ * decided for a room after that room's `founder.cancel` — are
+ * `t7ChainDefect`'s, read across the chain by room.
  *
  * A binding row shares its `command_id` column with the first Builder
  * command (contract §2, §13 B3, G4). It is not a decision, and these rules
@@ -164,6 +172,7 @@ export type BoundEntry =
  */
 export function boundDecisionDefect(entries: readonly BoundEntry[]): SequenceDefect | null {
   let journaledSeen = false;
+  let builderCommand = false;
   let planDecided = false;
   let cancelled = false;
   for (let index = 0; index < entries.length; index += 1) {
@@ -171,11 +180,18 @@ export function boundDecisionDefect(entries: readonly BoundEntry[]): SequenceDef
     const defect = (reason: string): SequenceDefect => ({ index, reason });
     if (entry.recordClass === 'binding') continue;
     if (entry.recordClass === 'command') {
-      if (entry.row.eventType === 'journaled') journaledSeen = true;
+      if (entry.row.eventType === 'journaled') {
+        journaledSeen = true;
+        builderCommand = isBuilderCommand(entry.row);
+      }
       continue;
     }
     if (!journaledSeen) return defect('a decision is bound to a command that was not journaled before it');
     if (cancelled) return defect('nothing is decided after founder.cancel');
+    if (isT7DecisionEvent(entry.row.decision)) {
+      if (!builderCommand) return defect(`a T7 act (${entry.row.decision}) is bound to the Builder command its T6 request arose in`);
+      continue;
+    }
     if (entry.row.decision === 'founder.cancel') {
       cancelled = true;
     } else {
@@ -305,6 +321,69 @@ export function bindingChainDefect(records: readonly ChainEntry[]): ChainDefect 
     }
     if (!sameRef(command.lifecycleEventRef, binding.row.lifecycleEventRef)) {
       return defect(`B6: a Builder command's lifecycle_event_ref names its room's runtime_room.bound entry (the binding at seq ${binding.seq})`);
+    }
+  }
+  return null;
+}
+
+/**
+ * The first defect in the chain's T7 acts, read across commands, in `seq`
+ * order, or `null`. `records` is the whole chain in `seq` order with each
+ * row's stored `command_id` column. The rules, from
+ * FOUNDER-RULING-20261117-BR-JOURNAL-PHASE5 C7 and C9 and
+ * FOUNDER-RULING-20261117-BR-T7-COMMAND-ID B1 and B2 (contract §2, §13):
+ *
+ * 1. C7, C9: no two T7 acts name the same request (`request_ref`, the T6
+ *    request's room id and event id).
+ * 2. T7-COMMAND-ID B1: the Builder command a T7 act's `command_id` column
+ *    names was journaled before it, for the act's own room
+ *    (`lifecycle_event_ref.room_id`).
+ * 3. T7-COMMAND-ID B2: no decision of any kind for a room follows that
+ *    room's `founder.cancel`, the room read from each decision row's
+ *    `lifecycle_event_ref`. `founder.cancel` is bound to a planner command
+ *    and a T7 act to a Builder command, so `boundDecisionDefect`, which reads
+ *    one command's rows, cannot see this across them.
+ *
+ * Each row is checked when the pass reaches it, so the defect returned is the
+ * one at the lowest seq.
+ */
+export function t7ChainDefect(records: readonly ChainEntry[]): ChainDefect | null {
+  const answered = new Map<string, string>();
+  const journaledCommandRoom = new Map<string, string | undefined>();
+  const cancelledRooms = new Map<string, string>();
+  for (const record of records) {
+    const defect = (reason: string): ChainDefect => ({ atSeq: record.seq, reason });
+    const decoded = record.decoded;
+    if (decoded.recordClass === 'command') {
+      if (decoded.row.eventType === 'journaled' && isBuilderCommand(decoded.row)) {
+        journaledCommandRoom.set(record.commandId, decoded.row.roomId);
+      }
+      continue;
+    }
+    if (decoded.recordClass !== 'decision') continue;
+    const row = decoded.row;
+    const room = row.lifecycleEventRef.roomId;
+    const cancelledAt = cancelledRooms.get(room);
+    if (cancelledAt !== undefined) {
+      return defect(`T7-COMMAND-ID B2: room ${room} was cancelled at seq ${cancelledAt}, and nothing is decided for it after`);
+    }
+    if (row.decision === 'founder.cancel') {
+      cancelledRooms.set(room, record.seq);
+      continue;
+    }
+    if (!isT7DecisionEvent(row.decision)) continue;
+    if (row.requestRef === undefined) return defect('C5: a T7 act names the T6 request it answers');
+    const key = `${row.requestRef.roomId}\u0000${row.requestRef.eventId}`;
+    const first = answered.get(key);
+    if (first !== undefined) {
+      return defect(`C7: request ${row.requestRef.eventId} of room ${row.requestRef.roomId} was answered at seq ${first}`);
+    }
+    answered.set(key, record.seq);
+    if (!journaledCommandRoom.has(record.commandId)) {
+      return defect(`T7-COMMAND-ID B1: the command_id column names Builder command ${record.commandId}, which was not journaled before this act`);
+    }
+    if (journaledCommandRoom.get(record.commandId) !== room) {
+      return defect(`T7-COMMAND-ID B1: Builder command ${record.commandId} is not of room ${room}, the act's room`);
     }
   }
   return null;

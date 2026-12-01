@@ -1,0 +1,387 @@
+/**
+ * Phase 5 build step 3, the journal: spec (d) v2 (`BRJ:d:2`) for the
+ * Founder's T7 acts, spec (f) (`BRJ:f:1`) for the typed subject of a T6
+ * request and the Founder's answer, and the verifier rules that read them
+ * (contract §2, §6.2, §8.3; FOUNDER-RULING-20261117-BR-JOURNAL-PHASE5 C2,
+ * C5, C7, C9, G2, G3; FOUNDER-RULING-20261117-BR-T7-COMMAND-ID B1, B2).
+ *
+ * The committed vector files are held byte-identical to a fresh build by
+ * `journal-vectors.test.ts`; these tests hold the rules the bytes encode.
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  GENESIS_CHAIN_HASH,
+  SPEC_ID_D,
+  SPEC_ID_D2,
+  answerDigest,
+  boundDecisionDefect,
+  chainHash,
+  commandSpecOrderDefect,
+  decisionSpecOrderDefect,
+  decodeDecisionRecordRow,
+  decodeDecisionRecordRowV2,
+  decodeJournalRow,
+  encodeDecisionAnswer,
+  encodeDecisionRecordRow,
+  encodeDecisionRecordRowV2,
+  encodeTypedSubject,
+  journalRowSpec,
+  redactAnswer,
+  redactCommandLine,
+  redactSubject,
+  subjectDigest,
+  t7ChainDefect,
+  textContainsCredentialMaterial,
+  type BoundEntry,
+  type ChainEntry,
+  type DecisionRecordRow,
+  type DecisionRecordRowV2,
+  type TypedSubject,
+} from '../packages/journal/src/index.js';
+import {
+  ANSWER_VECTOR_INPUT,
+  DECISION_V2_VECTOR_ROWS,
+  SUBJECT_VECTOR_INPUTS,
+} from './support/journal-vector-source.js';
+
+const vectorsDir = fileURLToPath(new URL('../../packages/journal/vectors/', import.meta.url));
+const PAT = `ghp_${'Z'.repeat(36)}`;
+
+const v2 = (index: number): DecisionRecordRowV2 => (DECISION_V2_VECTOR_ROWS[index] as { row: DecisionRecordRowV2 }).row;
+const subject = (index: number): TypedSubject => (SUBJECT_VECTOR_INPUTS[index] as { subject: TypedSubject }).subject;
+const hex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, 'hex'));
+
+interface ChainFileRow {
+  readonly spec: string;
+  readonly command_id: string;
+  readonly canonical_hex: string;
+  readonly chain_hash: string;
+}
+
+function loadChain(): ChainEntry[] {
+  const parsed = JSON.parse(readFileSync(`${vectorsDir}chain-t7.json`, 'utf8')) as { rows: ChainFileRow[] };
+  let prior = GENESIS_CHAIN_HASH;
+  return parsed.rows.map((row) => {
+    const bytes = hex(row.canonical_hex);
+    assert.equal(chainHash(prior, bytes), row.chain_hash);
+    prior = row.chain_hash;
+    const decoded = decodeJournalRow(bytes);
+    return { seq: decoded.row.seq, commandId: row.command_id, decoded };
+  });
+}
+
+function specsOf(): string[] {
+  const parsed = JSON.parse(readFileSync(`${vectorsDir}chain-t7.json`, 'utf8')) as { rows: ChainFileRow[] };
+  return parsed.rows.map((row) => journalRowSpec(hex(row.canonical_hex)));
+}
+
+describe('journal-t7 · spec (d) v2 encodes the T7 acts by its event matrix', () => {
+  it('encodes every vector row and decodes it back to its input', () => {
+    for (const { name, row } of DECISION_V2_VECTOR_ROWS) {
+      const bytes = encodeDecisionRecordRowV2(row);
+      assert.deepEqual(decodeDecisionRecordRowV2(bytes), row, name);
+      const dispatched = decodeJournalRow(bytes);
+      assert.equal(dispatched.recordClass, 'decision', name);
+      assert.deepEqual(dispatched.row, row, name);
+    }
+  });
+
+  it('carries the v1 events under v2 with no T7 field, and their bytes differ from v1 only by version and the four absent fields', () => {
+    const approved = v2(0);
+    const v1Bytes = Buffer.from(encodeDecisionRecordRow(approved as DecisionRecordRow));
+    const v2Bytes = Buffer.from(encodeDecisionRecordRowV2(approved));
+    assert.notDeepEqual(v1Bytes, v2Bytes);
+    const tail = Buffer.from([0x0b, 0x00, 0x0c, 0x00, 0x0d, 0x00, 0x0e, 0x00]);
+    assert.deepEqual(v2Bytes.subarray(v2Bytes.length - tail.length), tail);
+    const decodedV1 = decodeJournalRow(v1Bytes);
+    assert.ok(decodedV1.recordClass === 'decision' && decodedV1.row.decision === 'plan.approved');
+  });
+
+  it('refuses a T7 act under v1, and a T7 field on a v1 row', () => {
+    assert.throws(() => encodeDecisionRecordRow(v2(3) as unknown as DecisionRecordRow), /T7 act, which only BRJ:d:2 encodes/);
+    assert.throws(
+      () => encodeDecisionRecordRow({ ...(v2(0) as DecisionRecordRow), subjectDigest: 'a'.repeat(64) } as unknown as DecisionRecordRow),
+      /only BRJ:d:2 carries the T7 elements/,
+    );
+  });
+
+  it('refuses a T7 field on a plan decision under v2', () => {
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(0), requestRef: { roomId: 'r', eventId: 'e' } }), /carries no requestRef/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(1), newTokenCeiling: '5' }), /carries no newTokenCeiling/);
+  });
+
+  it('requires request_ref and subject_digest on every T7 act, from BLOCKED_ON_FOUNDER, with a plan_hash', () => {
+    for (const index of [2, 3, 4, 5]) {
+      const row = v2(index);
+      assert.throws(() => encodeDecisionRecordRowV2({ ...row, requestRef: undefined }), /request_ref/);
+      assert.throws(() => encodeDecisionRecordRowV2({ ...row, subjectDigest: undefined }), /subject_digest is required/);
+      assert.throws(() => encodeDecisionRecordRowV2({ ...row, subjectDigest: 'ABC' }), /64 lowercase hex/);
+      assert.throws(() => encodeDecisionRecordRowV2({ ...row, recordedState: 'BUILDING' }), /fires only from BLOCKED_ON_FOUNDER/);
+      assert.throws(() => encodeDecisionRecordRowV2({ ...row, planHash: undefined }), /plan_hash is required/);
+    }
+  });
+
+  it('holds a T7 act to its own room, and never to its own lifecycle entry as the request', () => {
+    const row = v2(3);
+    assert.throws(
+      () => encodeDecisionRecordRowV2({ ...row, requestRef: { roomId: 'another-room', eventId: row.requestRef?.eventId ?? '' } }),
+      /request of its own room/,
+    );
+    assert.throws(
+      () => encodeDecisionRecordRowV2({ ...row, requestRef: { roomId: row.lifecycleEventRef.roomId, eventId: row.lifecycleEventRef.eventId } }),
+      /never the T7 act's own lifecycle entry/,
+    );
+  });
+
+  it('carries answer_digest on decision.answered only, and new_token_ceiling on ceiling.raised only', () => {
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(2), answerDigest: undefined }), /answer_digest is required/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(3), answerDigest: 'a'.repeat(64) }), /carries no answer_digest/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(5), newTokenCeiling: undefined }), /new_token_ceiling is required/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(5), newTokenCeiling: '0400000' }), /not canonical/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(5), newTokenCeiling: '0' }), /not canonical/);
+    assert.throws(() => encodeDecisionRecordRowV2({ ...v2(4), newTokenCeiling: '400000' }), /carries no new_token_ceiling/);
+  });
+
+  it('decodes each version only under its own spec id', () => {
+    const v2Bytes = encodeDecisionRecordRowV2(v2(3));
+    assert.throws(() => decodeDecisionRecordRow(v2Bytes), /expected spec BRJ:d:1/);
+    const v1Bytes = encodeDecisionRecordRow(v2(0) as DecisionRecordRow);
+    assert.throws(() => decodeDecisionRecordRowV2(v1Bytes), /expected spec BRJ:d:2/);
+  });
+
+  it('refuses v2 bytes that carry a T7 field on a plan decision, by the round trip', () => {
+    const good = Buffer.from(encodeDecisionRecordRowV2(v2(0)));
+    const smuggled = Buffer.concat([
+      good.subarray(0, good.length - 8),
+      Buffer.from([0x0b, 0x00, 0x0c, 0x01]),
+      Buffer.from([0x00, 0x00, 0x00, 0x40]),
+      Buffer.from('a'.repeat(64)),
+      Buffer.from([0x0d, 0x00, 0x0e, 0x00]),
+    ]);
+    assert.throws(() => decodeDecisionRecordRowV2(new Uint8Array(smuggled)));
+  });
+});
+
+describe('journal-t7 · spec (f) subjects and answers', () => {
+  it('gives each subject vector a distinct digest, and an answer a digest no subject has', () => {
+    const digests = SUBJECT_VECTOR_INPUTS.map(({ subject: s }) => subjectDigest(s));
+    assert.equal(new Set(digests).size, digests.length);
+    assert.ok(!digests.includes(answerDigest(ANSWER_VECTOR_INPUT)));
+  });
+
+  it('binds a subject to its room and its Builder command', () => {
+    const base = subject(2);
+    assert.notEqual(subjectDigest(base), subjectDigest({ ...base, roomId: `${base.roomId}x` }));
+    assert.notEqual(subjectDigest(base), subjectDigest({ ...base, commandId: `${base.commandId}x` }));
+  });
+
+  it('refuses free text that still carries credential material, so redaction runs before the bytes are formed', () => {
+    const shell = subject(2);
+    assert.throws(() => encodeTypedSubject({ ...shell, commandText: `curl -H token:${PAT}` } as TypedSubject), /credential-shaped/);
+    assert.throws(() => encodeTypedSubject({ ...subject(0), summary: `leaked ${PAT}` } as TypedSubject), /credential-shaped/);
+    assert.throws(() => encodeTypedSubject({ ...subject(0), paths: [`x/${PAT}`] } as TypedSubject), /credential-shaped/);
+    assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text: `use ${PAT}` }), /credential-shaped/);
+  });
+
+  it('redacts before encoding, and the bytes hold no seeded credential', () => {
+    const dirty = { ...subject(2), commandText: `GITHUB_TOKEN=${PAT}  npm  publish --token ${PAT}` } as TypedSubject;
+    const clean = redactSubject(dirty);
+    const bytes = Buffer.from(encodeTypedSubject(clean)).toString('latin1');
+    assert.ok(!bytes.includes(PAT), 'a seeded credential reached the subject bytes');
+    const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text: `rotate ${PAT} first` });
+    assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(PAT));
+  });
+
+  it('keeps a command line spacing while redacting it, deterministically', () => {
+    const line = `GITHUB_TOKEN=${PAT}  make  --token ${PAT} build`;
+    const once = redactCommandLine(line);
+    assert.equal(once, redactCommandLine(line));
+    assert.ok(!textContainsCredentialMaterial(once));
+    assert.ok(textContainsCredentialMaterial(line));
+    assert.ok(textContainsCredentialMaterial(`echo Bearer ${'A'.repeat(40)}`) === textContainsCredentialMaterial(`Bearer ${'A'.repeat(40)}`));
+    assert.equal(once.split(' ').length, line.split(' ').length);
+    assert.equal(redactCommandLine('npm  run   build'), 'npm  run   build');
+  });
+
+  it('holds the type matrix: no stray field, closed reasons and categories, canonical token counts', () => {
+    assert.throws(() => encodeTypedSubject({ ...subject(4), category: 'write' } as unknown as TypedSubject), /carries no category/);
+    assert.throws(() => encodeTypedSubject({ ...subject(0), reason: 'OTHER' } as unknown as TypedSubject), /not a decision reason/);
+    assert.throws(() => encodeTypedSubject({ ...subject(2), category: 'read' } as unknown as TypedSubject), /write, git, network or shell/);
+    assert.throws(() => encodeTypedSubject({ ...subject(2), actionKind: 'file' } as unknown as TypedSubject), /not a command action kind/);
+    assert.throws(() => encodeTypedSubject({ ...subject(5), tokensSpent: '01' } as TypedSubject), /not canonical/);
+    assert.throws(() => encodeTypedSubject({ ...subject(5), tokenCeiling: '0' } as TypedSubject), /at least 1/);
+    assert.throws(() => encodeTypedSubject({ ...subject(0), commandId: ' ' } as TypedSubject), /command_id must be non-empty/);
+  });
+});
+
+describe('journal-t7 · the verifier reads the T7 acts (C7, C9; T7-COMMAND-ID B1, B2)', () => {
+  it('passes the committed T7 chain under every rule', () => {
+    const records = loadChain();
+    const specs = specsOf();
+    assert.equal(commandSpecOrderDefect(specs), null);
+    assert.equal(decisionSpecOrderDefect(specs), null);
+    assert.equal(t7ChainDefect(records), null);
+    const groups = new Map<string, BoundEntry[]>();
+    for (const record of records) {
+      const group = groups.get(record.commandId) ?? [];
+      group.push(record.decoded as BoundEntry);
+      groups.set(record.commandId, group);
+    }
+    for (const [commandId, entries] of groups) assert.equal(boundDecisionDefect(entries), null, commandId);
+  });
+
+  it('refuses a BRJ:d:1 decision row after a BRJ:d:2 one', () => {
+    assert.equal(decisionSpecOrderDefect([SPEC_ID_D, SPEC_ID_D2, SPEC_ID_D2]), null);
+    assert.match(decisionSpecOrderDefect([SPEC_ID_D2, 'BRJ:c:2', SPEC_ID_D]) ?? '', /BRJ:d:1 decision row after a BRJ:d:2 one/);
+    assert.equal(commandSpecOrderDefect(['BRJ:c:2', SPEC_ID_D2, 'BRJ:c:2']), null);
+  });
+
+  it('refuses a second T7 act for one request (C7)', () => {
+    const records = loadChain();
+    const approved = records[6] as ChainEntry;
+    const again: ChainEntry = { ...approved, seq: '11', decoded: { recordClass: 'decision', row: { ...(approved.decoded.row as DecisionRecordRowV2), seq: '11', decision: 'command.denied' } } };
+    const defect = t7ChainDefect([...records, again]);
+    assert.equal(defect?.atSeq, '11');
+    assert.match(defect?.reason ?? '', /C7: request evt_example_0412/);
+  });
+
+  it('refuses a T7 act whose command_id column names no Builder command journaled before it, or one of another room (B1)', () => {
+    const records = loadChain();
+    const act = records[6] as ChainEntry;
+    const unknown = t7ChainDefect(records.map((r) => (r === act ? { ...r, commandId: 'cmd_example_9999' } : r)));
+    assert.match(unknown?.reason ?? '', /not journaled before this act/);
+    const planner = t7ChainDefect(records.map((r) => (r === act ? { ...r, commandId: 'cmd_example_0401' } : r)));
+    assert.match(planner?.reason ?? '', /not journaled before this act/);
+    const otherRoom = 'aaaaaaaa-0000-4000-8000-000000000499';
+    const row = act.decoded.row as DecisionRecordRowV2;
+    const moved: ChainEntry = {
+      ...act,
+      decoded: {
+        recordClass: 'decision',
+        row: { ...row, lifecycleEventRef: { roomId: otherRoom, eventId: row.lifecycleEventRef.eventId }, requestRef: { roomId: otherRoom, eventId: row.requestRef?.eventId ?? '' } },
+      },
+    };
+    assert.match(t7ChainDefect(records.map((r) => (r === act ? moved : r)))?.reason ?? '', /is not of room/);
+  });
+
+  it('refuses any decision for a room after its founder.cancel, across commands (B2)', () => {
+    const records = loadChain();
+    const plan = records[2] as ChainEntry;
+    const cancel: ChainEntry = {
+      seq: '3',
+      commandId: plan.commandId,
+      decoded: {
+        recordClass: 'decision',
+        row: { ...(plan.decoded.row as DecisionRecordRowV2), decision: 'founder.cancel' },
+      },
+    };
+    const defect = t7ChainDefect(records.map((r) => (r === plan ? cancel : r)));
+    assert.equal(defect?.atSeq, '7');
+    assert.match(defect?.reason ?? '', /was cancelled at seq 3/);
+  });
+
+  it('refuses a T7 act bound to a planner command, and does not count T7 acts as plan decisions', () => {
+    const records = loadChain();
+    const plannerGroup = records.filter((r) => r.commandId === 'cmd_example_0401').map((r) => r.decoded as BoundEntry);
+    const t7 = (records[6] as ChainEntry).decoded as BoundEntry;
+    assert.match(boundDecisionDefect([...plannerGroup, t7])?.reason ?? '', /bound to the Builder command/);
+    const builderGroup = records.filter((r) => r.commandId === 'cmd_example_0402').map((r) => r.decoded as BoundEntry);
+    assert.ok(builderGroup.filter((e) => e.recordClass === 'decision').length >= 3);
+    assert.equal(boundDecisionDefect(builderGroup), null);
+  });
+});
+
+/**
+ * A second writer for each new spec, from the spec documents' tables byte by
+ * byte rather than through the encoders' helpers, so the committed vectors
+ * are held to the documents and not only to the implementation that
+ * generated them (contract §6.2: two conforming implementations, byte-
+ * identical forms).
+ */
+describe('journal-t7 · an independent writer reproduces the committed vectors from the specs', () => {
+  const lp = (value: string): Buffer => {
+    const body = Buffer.from(value, 'utf8');
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(body.length);
+    return Buffer.concat([length, body]);
+  };
+  const str = (tag: number, value: string | undefined): Buffer =>
+    value === undefined ? Buffer.of(tag, 0x00) : Buffer.concat([Buffer.of(tag, 0x01), lp(value)]);
+  const pair = (tag: number, value: { roomId: string; eventId: string } | undefined): Buffer =>
+    value === undefined ? Buffer.of(tag, 0x00) : Buffer.concat([Buffer.of(tag, 0x01), lp(value.roomId), lp(value.eventId)]);
+  const arr = (tag: number, values: readonly string[] | undefined): Buffer => {
+    if (values === undefined) return Buffer.of(tag, 0x00);
+    const count = Buffer.alloc(4);
+    count.writeUInt32BE(values.length);
+    return Buffer.concat([Buffer.of(tag, 0x01), count, ...values.map(lp)]);
+  };
+
+  /** `serialization-d-decision-row-v2.md`: version 1's ten fields, then 0x0b to 0x0e. */
+  const decisionV2 = (row: DecisionRecordRowV2): Buffer =>
+    Buffer.concat([
+      lp('BRJ:d:2'),
+      str(0x01, 'decision'),
+      str(0x02, row.seq),
+      str(0x03, row.decision),
+      str(0x04, row.actorId),
+      str(0x05, row.recordedState),
+      str(0x06, row.priorState),
+      str(0x07, row.planHash),
+      str(0x08, row.authorizationRef),
+      pair(0x09, row.lifecycleEventRef),
+      str(0x0a, row.recordedAt),
+      pair(0x0b, row.requestRef),
+      str(0x0c, row.subjectDigest),
+      str(0x0d, row.answerDigest),
+      str(0x0e, row.newTokenCeiling),
+    ]);
+
+  /** `serialization-f-subject.md`, the subject form: every tag 0x01 to 0x0f, in order. */
+  const subjectBytes = (s: Record<string, unknown>): Buffer =>
+    Buffer.concat([
+      lp('BRJ:f:1'),
+      str(0x01, 'subject'),
+      str(0x02, s.subjectType as string),
+      str(0x03, s.roomId as string),
+      str(0x04, s.commandId as string),
+      str(0x05, s.reason as string | undefined),
+      str(0x06, s.summary as string | undefined),
+      arr(0x07, s.paths as readonly string[] | undefined),
+      str(0x08, s.actionKind as string | undefined),
+      str(0x09, s.category as string | undefined),
+      str(0x0a, s.commandText as string | undefined),
+      str(0x0b, s.destination as string | undefined),
+      str(0x0c, s.tokenCeiling as string | undefined),
+      str(0x0d, s.tokensSpent as string | undefined),
+      str(0x0e, s.tokensReserved as string | undefined),
+      str(0x0f, s.tokensRequested as string | undefined),
+    ]);
+
+  it('writes every committed BRJ:d:2 vector', () => {
+    const parsed = JSON.parse(readFileSync(`${vectorsDir}decision-row-v2.json`, 'utf8')) as {
+      vectors: { name: string; input: DecisionRecordRowV2; canonical_hex: string }[];
+    };
+    assert.equal(parsed.vectors.length, DECISION_V2_VECTOR_ROWS.length);
+    for (const vector of parsed.vectors) {
+      assert.equal(decisionV2(vector.input).toString('hex'), vector.canonical_hex, vector.name);
+    }
+  });
+
+  it('writes every committed BRJ:f:1 subject and answer', () => {
+    const parsed = JSON.parse(readFileSync(`${vectorsDir}subject.json`, 'utf8')) as {
+      subjects: { name: string; input: Record<string, unknown>; canonical_hex: string }[];
+      answers: { name: string; input: { requestRef: { roomId: string; eventId: string }; text: string }; canonical_hex: string }[];
+    };
+    assert.equal(parsed.subjects.length, SUBJECT_VECTOR_INPUTS.length);
+    for (const vector of parsed.subjects) {
+      assert.equal(subjectBytes(vector.input).toString('hex'), vector.canonical_hex, vector.name);
+    }
+    for (const vector of parsed.answers) {
+      const written = Buffer.concat([lp('BRJ:f:1'), str(0x01, 'answer'), pair(0x10, vector.input.requestRef), str(0x11, vector.input.text)]);
+      assert.equal(written.toString('hex'), vector.canonical_hex, vector.name);
+    }
+  });
+});

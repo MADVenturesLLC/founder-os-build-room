@@ -32,8 +32,11 @@ import {
 import {
   RECORD_CLASS_DECISION,
   SPEC_ID_D,
+  SPEC_ID_D2,
   encodeDecisionRecordRow,
+  encodeDecisionRecordRowV2,
   type DecisionRecordRow,
+  type DecisionRecordRowV2,
 } from './decision-row.js';
 import {
   RECORD_CLASS_BINDING,
@@ -288,6 +291,53 @@ export function decodeDecisionRecordRow(bytes: Uint8Array): DecisionRecordRow {
 }
 
 /**
+ * Spec (d) v2: version 1's fields, then `request_ref`, `subject_digest`,
+ * `answer_digest` and `new_token_ceiling`, each present or absent by the
+ * event matrix. The round trip through `encodeDecisionRecordRowV2` holds the
+ * matrix, so bytes that carry a T7 field on a plan decision, or omit one a T7
+ * act requires, are refused.
+ */
+export function decodeDecisionRecordRowV2(bytes: Uint8Array): DecisionRecordRowV2 {
+  const r = new Reader(bytes);
+  readSpec(r, SPEC_ID_D2);
+  const recordClass = r.requiredString(0x01);
+  if (recordClass !== RECORD_CLASS_DECISION) {
+    throw new JournalDecodeError(`${SPEC_ID_D2} carries record class ${RECORD_CLASS_DECISION}, found ${JSON.stringify(recordClass)}`);
+  }
+  const seq = r.requiredString(0x02);
+  const decision = r.requiredString(0x03);
+  const actorId = r.requiredString(0x04);
+  const recordedState = r.requiredString(0x05);
+  const priorState = r.optionalString(0x06);
+  const planHash = r.optionalString(0x07);
+  const authorizationRef = r.requiredString(0x08);
+  const lifecycleEventRef = r.optionalPair(0x09);
+  const recordedAt = r.requiredString(0x0a);
+  const requestRef = r.optionalPair(0x0b);
+  const subjectDigest = r.optionalString(0x0c);
+  const answerDigest = r.optionalString(0x0d);
+  const newTokenCeiling = r.optionalString(0x0e);
+  r.end();
+  if (lifecycleEventRef === undefined) throw new JournalDecodeError(`${SPEC_ID_D2}: lifecycle_event_ref is required`);
+  const row = compact({
+    seq,
+    decision,
+    actorId,
+    recordedState,
+    priorState,
+    planHash,
+    authorizationRef,
+    lifecycleEventRef,
+    recordedAt,
+    requestRef,
+    subjectDigest,
+    answerDigest,
+    newTokenCeiling,
+  }) as unknown as DecisionRecordRowV2;
+  return roundTrip(bytes, row, encodeDecisionRecordRowV2, SPEC_ID_D2);
+}
+
+/**
  * Spec (e) v1. Every field is required: an absent presence byte anywhere is
  * refused, as the encoder has no absent form for any of them.
  */
@@ -327,7 +377,7 @@ export function decodeBindingRecordRow(bytes: Uint8Array): BindingRecordRow {
 
 export type DecodedJournalRow =
   | { readonly recordClass: typeof RECORD_CLASS_COMMAND; readonly row: CommandEventRow }
-  | { readonly recordClass: typeof RECORD_CLASS_DECISION; readonly row: DecisionRecordRow }
+  | { readonly recordClass: typeof RECORD_CLASS_DECISION; readonly row: DecisionRecordRowV2 }
   | { readonly recordClass: typeof RECORD_CLASS_BINDING; readonly row: BindingRecordRow };
 
 /**
@@ -344,6 +394,7 @@ export function decodeJournalRow(bytes: Uint8Array): DecodedJournalRow {
   if (spec === SPEC_ID_C) return { recordClass: RECORD_CLASS_COMMAND, row: decodeCommandEventRow(bytes) };
   if (spec === SPEC_ID_C2) return { recordClass: RECORD_CLASS_COMMAND, row: decodeCommandEventRowV2(bytes) };
   if (spec === SPEC_ID_D) return { recordClass: RECORD_CLASS_DECISION, row: decodeDecisionRecordRow(bytes) };
+  if (spec === SPEC_ID_D2) return { recordClass: RECORD_CLASS_DECISION, row: decodeDecisionRecordRowV2(bytes) };
   if (spec === SPEC_ID_E) return { recordClass: RECORD_CLASS_BINDING, row: decodeBindingRecordRow(bytes) };
   throw new JournalDecodeError(`not a journal row spec: ${JSON.stringify(spec)}`);
 }

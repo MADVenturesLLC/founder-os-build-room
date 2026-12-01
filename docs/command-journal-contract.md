@@ -1,4 +1,4 @@
-# Build Room Canonical Command Journal — Contract v0.19 (PROPOSED)
+# Build Room Canonical Command Journal — Contract v0.20 (PROPOSED)
 
 Status: **proposed** — Phase 4 journal-first implementation order, step 1
 ("establish the command-journal contract and invariants"). The two clauses
@@ -22,6 +22,17 @@ pull request that brings this document to v0.19 has merged. The
 refusal of the generic event route (§8.4, the ruling's Part F) may
 merge before it, and for the T6, T7 and T8 events it has. This
 document carries the ruling from that merge.
+
+**v0.20, the T7 decision rows' `command_id` — [RULED, §13.1].** The
+Founder's ruling of 2026-11-17, `FOUNDER-RULING-20261117-BR-T7-COMMAND-ID`,
+settles the one point §13 left open: what the stored `command_id` column
+holds on a T7 decision row. Its C2 folds it into §§2 and 13 in the Build
+Room pull request that implements step 3 of the Phase 5 order (the T7
+decision rows, `BRJ:d:2` and the verifier rules of C9). Its text and
+SHA-256 are quoted in §13.1, and each clause is marked
+**[RULED, §13.1 <clause>]** where it lands. It is in force from the
+Founder's signature and authorizes no code, migration, merge or
+deployment (its C1).
 
 **Authority derivation — this document is an implementation contract, not
 governance doctrine.** Its entire authority derives from the FounderOS
@@ -269,11 +280,16 @@ names the planner command whose plan the decision decides, and on a T22
 row the room's latest journaled planner command, whether or not a plan
 exists (`packages/control-plane/src/plan-decision.ts`, which refuses
 the cancel when the room has none). On a binding row it names the first
-Builder command, the one the binding commits with (B3). C9 binds each
-T7 decision to the Builder command its request arose in (Phase 5
-verification, below, and §7.7); the ruling does not say which stored
-column carries that binding on a T7 decision row, and §13 records the
-point as open.
+Builder command, the one the binding commits with (B3).
+**[RULED, §13.1 B1]** On a `decision.answered`, `command.approved`,
+`command.denied` or `ceiling.raised` row it names the Builder command
+that the T6 request it answers names. The control plane takes it from
+that request's lifecycle entry, never from the caller of the act. It
+stays outside the row's canonical bytes, and no schema change follows
+(§13.1 B3). Until v0.20 this paragraph ended: "C9 binds each T7 decision
+to the Builder command its request arose in (Phase 5 verification,
+below, and §7.7); the ruling does not say which stored column carries
+that binding on a T7 decision row, and §13 records the point as open."
 
 **Binding-class records — [RULED, §13 Part B].** The room binding,
 `runtime_room.bound`, is journaled as a third record class, `binding`
@@ -338,6 +354,22 @@ Stated here rather than in §§3 and 4, which the ruling leaves unchanged
   name the same request; and no decision for a room follows that room's
   `founder.cancel`. The rule that a plan is decided once stands for plan
   decisions.
+  **[RULED, §13.1 B2]** C9 reads by the stored `command_id` column: the
+  decisions bound to a Builder command are the T7 rows whose column
+  names it, and that command's `journaled` row precedes them. The rule
+  that a plan is decided once covers `plan.approved` and
+  `plan.revision_requested` only. Because `founder.cancel` is bound to a
+  planner command, the rule that no decision for a room follows that
+  room's `founder.cancel` is checked across the chain, by the room id of
+  each decision row's `lifecycle_event_ref`. *Implementation (the
+  builder's note, not a ruled clause):* `boundDecisionDefect` reads one
+  `command_id`'s rows (the `journaled` row first, a T7 act bound to a
+  Builder command, a plan decided once), and `t7ChainDefect` reads the
+  whole chain (one T7 act per request, the act's Builder command
+  journaled before it for its room, nothing decided for a room after its
+  cancel), both in `packages/journal/src/sequence.ts`; `verify()` runs
+  both, and `decisionSpecOrderDefect` holds the move from `BRJ:d:1` to
+  `BRJ:d:2`.
 
 ## 3. Storage locus and sole writer — [RULED]
 
@@ -673,6 +705,13 @@ as written.
    bytes name. `BRJ:d:2`, `BRJ:e:1` (binding rows) and `BRJ:f:1` (typed
    subjects and answers) are each written with golden vectors generated
    by the implementation before the corresponding hashing.
+   *Where they are (v0.20; the builder's note, not a ruled clause):*
+   `BRJ:d:2` is `packages/journal/specs/serialization-d-decision-row-v2.md`,
+   with vectors `packages/journal/vectors/decision-row-v2.json` and
+   `chain-t7.json`; `BRJ:f:1` is
+   `packages/journal/specs/serialization-f-subject.md`, with vectors
+   `packages/journal/vectors/subject.json`; `BRJ:e:1` is
+   `packages/journal/specs/serialization-e-binding-row.md`.
 3. Security-negative obligation: seeded credential-shaped values in
    command envelopes must never reach a persisted row (stop-gate §7.3).
 4. Committed exports or diagnostics derived from the journal follow the
@@ -1198,14 +1237,82 @@ file, ending in one LF.)
 - J1 to J3: the preamble and this section.
 - K, the signature: the signature line above.
 
-**One point the ruling leaves open.** C9 binds each T7 decision to a
-Builder command, and G4 states what the stored `command_id` column
-holds on a plan decision (the planner command) and on a binding row (the
-first Builder command). It does not say what that column holds on a T7
-decision row, and §2 does not supply it. The `BRJ:d:2` work needs the
-answer; it is the Founder's.
+**One point the ruling left open, since ruled.** C9 binds each T7
+decision to a Builder command, and G4 states what the stored
+`command_id` column holds on a plan decision (the planner command) and
+on a binding row (the first Builder command). It did not say what that
+column holds on a T7 decision row, and §2 did not supply it. The
+Founder ruled it on 2026-11-17, in §13.1.
+
+### 13.1 Founder ruling — T7 decision rows' `command_id` (2026-11-17) — [RULED]
+
+On 2026-11-17 the Founder signed
+`FOUNDER-RULING-20261117-BR-T7-COMMAND-ID` in the builder's session. It
+is recorded verbatim in FounderOS, `DEC-20260827-01` Section 15. Its C2
+directs this fold: the ruling's text and SHA-256 quoted here, each
+clause marked as ruled where it lands, in §§2 and 13, in the Build Room
+pull request that implements step 3 of the Phase 5 order.
+
+**The text.** The text delivered for signature is 3,581 bytes, 24 lines,
+SHA-256 `04efa21faaf6ae659c3b506b0c021391a4b0064e80e13bdd368ebf745f31e98e`.
+The signed copy is that text with its date line "Date: 2026-11-__
+(UTC)" made "Date: 2026-11-17 (UTC)": 3,581 bytes, 24 lines, SHA-256
+`35d40cb049fb650d7d0a9e7070e1cb0b0bc003587f65c9ec45fbed34d335963c`.
+
+```text
+FOUNDER-RULING-20261117-BR-T7-COMMAND-ID: what the stored command_id holds on a T7 decision row
+Status: DRAFT, prepared by the builder for my review. It has no effect until I sign it in the builder's session.
+Repositories: MADVenturesLLC/founder-os-build-room (the contract and the journal); MADVenturesLLC/FounderOS (where it is recorded)
+Acts under: FOUNDER-RULING-20261117-BR-JOURNAL-PHASE5, whose fold, docs/command-journal-contract.md v0.19 (Build Room main 70c93a1149598662c68fdc08323a79a8ac8e1172), states this point open in its section 13; B6 of FOUNDER-AUTHORIZATION-20261116-BR-PHASE5
+
+Part A: Basis
+A1. Every journal row has a stored command_id column, required and outside the row's canonical bytes. G4 of my journal ruling and the contract fix it for plan decisions (the planner command whose plan the row decides), for founder.cancel (the room's latest journaled planner command) and for the binding record (the first Builder command). Nothing fixes it for my four T7 acts.
+A2. C9 speaks of "the decisions bound to a Builder command" and requires that command's journaled row to precede them. The journal binds a decision to a command only through that column. C5's closed element set for the T7 acts carries no command field.
+A3. Every T6 request names the Builder command it arose in, and the control plane refuses a request that names anything but the room's own unfinished command (C2 and C3 of my journal ruling; contract section 7.7).
+
+Part B: The ruling
+B1. The stored command_id of a decision.answered, command.approved, command.denied or ceiling.raised row names the Builder command that the T6 request it answers names. The control plane takes it from that request's lifecycle entry, never from the caller of the act. It stays outside the row's canonical bytes.
+B2. C9 reads by that column. The decisions bound to a Builder command are the T7 rows whose column names it, and that command's journaled row precedes them. The rule that a plan is decided once covers plan.approved and plan.revision_requested only. Because founder.cancel is bound to a planner command, the rule that no decision for a room follows that room's founder.cancel is checked across the chain, by the room id of each decision row's lifecycle_event_ref.
+B3. No schema change follows. The column, its constraints and the at-most-once index are unchanged, and the migration of G1 carries nothing more for this ruling.
+B4. Alternatives considered and not ruled: the planner command, which leaves C9's first rule nothing in the journal to check unless C5's element set gains a command field; and an identifier per request, which gives the column a value that is not a command.
+
+Part C: Effect and recording
+C1. This ruling is in force from my signature. It authorizes no code, migration, merge or deployment.
+C2. The builder folds it into docs/command-journal-contract.md, sections 2 and 13, each clause marked as ruled and this ruling's text and SHA-256 quoted, in the Build Room pull request that implements step 3 of B3 of the Phase 5 authorization (the T7 decision rows, BRJ:d:2 and the verifier rules of C9). That pull request takes independent Tier-2 review of its exact final head and my SHA-named merge authorization.
+C3. The builder records this ruling verbatim, with its SHA-256, as a new section of FounderOS DEC-20260827-01 and a decision-log entry, in one pull request, with independent Tier-2 review of its exact final head and my SHA-named merge authorization. That pull request may also record my next ruling.
+
+Part D: Signature
+Signed: Michael Daley
+Date: 2026-11-17 (UTC)
+```
+
+(The block is the signed copy byte for byte; its SHA-256 is over that
+file, ending in one LF.)
+
+**Where each clause lands.**
+
+- A1 to A3: the basis, not folded.
+- B1: §2, "The stored `command_id` column".
+- B2: §2, "Phase 5 schema and verification", the verification item.
+- B3: §2, "The stored `command_id` column": no schema change follows;
+  migration `0011_phase5_binding` carries nothing for it.
+- B4: the alternatives, not folded.
+- C1, C3: in force from the signature; recorded in FounderOS.
+- C2: this section, the preamble and the changelog.
+- D, the signature: the signature line above.
 
 ## Changelog
+
+- **v0.20 (2026-12-01):** `FOUNDER-RULING-20261117-BR-T7-COMMAND-ID`,
+  which the Founder signed in the builder's session on 2026-11-17,
+  quoted with its SHA-256 in new §13.1 and folded as its C2 directs, in
+  the Build Room pull request of Phase 5 build step 3
+  (FOUNDER-ACT-20261201-BR-PHASE5-STEP3): §2's stored `command_id`
+  column now says what it holds on a T7 decision row (B1, B3), with the
+  sentence it replaces quoted in place; §2's verification item reads C9
+  by that column (B2); §13's open point says it is ruled. §6.2 names the
+  files of specifications (d) v2 and (f), as builder's notes. Nothing
+  else is edited.
 
 - **v0.19 (2026-11-17):** the Phase 5 amendment,
   `FOUNDER-RULING-20261117-BR-JOURNAL-PHASE5`, which the Founder signed

@@ -127,6 +127,7 @@ import {
   commandSequenceDefect,
   commandSpecOrderDefect,
   containsCredentialMaterial,
+  decisionSpecOrderDefect,
   decodeJournalRow,
   deriveCommandState,
   encodeBindingRecordRow,
@@ -137,6 +138,7 @@ import {
   isCanonicalSeq,
   journalRowSpec,
   normalizeForJournal,
+  t7ChainDefect,
   type BindingRecordRow,
   type BoundEntry,
   type CommandEventRow,
@@ -1303,11 +1305,12 @@ async function scanChain(client: PoolClient): Promise<{ result: JournalVerifyRes
   }
   // One pass over the whole chain. Only when it fails is the first failing prefix found,
   // to name its seq: row i of the scan is seq i + 1, the scan having refused any gap.
-  const order = commandSpecOrderDefect(specs);
-  if (order !== null) {
+  for (const orderDefect of [commandSpecOrderDefect, decisionSpecOrderDefect]) {
+    const order = orderDefect(specs);
+    if (order === null) continue;
     let at = specs.length;
     for (let i = 1; i <= specs.length; i += 1) {
-      if (commandSpecOrderDefect(specs.slice(0, i)) !== null) {
+      if (orderDefect(specs.slice(0, i)) !== null) {
         at = i;
         break;
       }
@@ -1322,6 +1325,11 @@ async function scanChain(client: PoolClient): Promise<{ result: JournalVerifyRes
   // and rooms (journal ruling B3, B5 both directions, B6).
   const binding = bindingChainDefect(records);
   if (binding !== null) return fail(`binding: ${binding.reason}`, binding.atSeq);
+  // The T7 rules span commands too: one act per request, the act's Builder
+  // command journaled before it for its room, and nothing decided for a room
+  // after its founder.cancel (journal ruling C7, C9; T7 command_id ruling B1, B2).
+  const t7 = t7ChainDefect(records);
+  if (t7 !== null) return fail(`t7: ${t7.reason}`, t7.atSeq);
   return { result: { ok: true, headSeq: tailSeq, headChainHash: prior, commands: byCommand.size }, records };
 }
 

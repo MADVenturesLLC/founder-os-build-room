@@ -1318,7 +1318,9 @@ const EXPECTED_CONTENT: Record<string, string> = {
   [at(JOURNAL_STORE, 'readBound')]: '34bdfdea8e0ec85e',
   [at(JOURNAL_STORE, 'requireLifecycleEvent')]: 'd4f38c406e2b19c4',
   [at(JOURNAL_STORE, 'requireNamesBinding')]: '9ac0beafdba396bb',
-  [at(JOURNAL_STORE, 'scanChain')]: '157511cd158ea656',
+  // Step 3 (FOUNDER-ACT-20261201-BR-PHASE5-STEP3): verify() also runs the decision
+  // spec order and the T7 chain rules after the binding pass; it writes nothing.
+  [at(JOURNAL_STORE, 'scanChain')]: '0df518a72824f525',
   [at(PLAN_STORE, 'LIFECYCLE_SQL')]: '00b85679c9b03620',
   [at(PLAN_STORE, 'recordPlan')]: '84674d724fcf3e70',
   [at(PLANNER_LOOP, 'T1_FACTS_SQL')]: '50ff4338623a7568',
