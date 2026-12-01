@@ -284,6 +284,58 @@ describe('journal-t7 · a secret-bearing flag value never reaches the bytes (Tie
   });
 });
 
+describe('journal-t7 · a quoted or escaped secret value is one value (confirmation P2 at 3a493fc)', () => {
+  const HEAD = 'fixture';
+  const TAIL = 'tailword';
+  const quoted = [
+    `--password "${HEAD} ${TAIL}"`,
+    `--password '${HEAD} ${TAIL}'`,
+    `--password  "${HEAD}   ${TAIL}"`,
+    `--password="${HEAD} ${TAIL}"`,
+    `--password='${HEAD} ${TAIL}'`,
+    `DATABASE_URL="${HEAD} ${TAIL}"`,
+    `GITHUB_TOKEN='${HEAD} ${TAIL}' npm publish`,
+    `--password ${HEAD}\\ ${TAIL}`,
+    `--password ${HEAD}"x ${TAIL}"`,
+    `--token "${HEAD} \\"${TAIL}\\""`,
+    `--password "${HEAD} ${TAIL}`,
+    `run --api-key "${HEAD}\t${TAIL}" --verbose`,
+  ];
+
+  it('redacts the whole value, quotes and all, and the encoders accept the result', () => {
+    for (const text of quoted) {
+      const once = redactText(text);
+      assert.ok(!once.includes(HEAD) && !once.includes(TAIL), `${JSON.stringify(text)} -> ${JSON.stringify(once)}`);
+      assert.equal(textContainsCredentialMaterial(once), false, JSON.stringify(once));
+      const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+      const bytes = Buffer.from(encodeTypedSubject(shell)).toString('latin1');
+      assert.ok(!bytes.includes(HEAD) && !bytes.includes(TAIL), JSON.stringify(text));
+      const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text });
+      assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(TAIL));
+    }
+  });
+
+  it('refuses each raw form at the encoders', () => {
+    for (const text of quoted) {
+      assert.throws(() => encodeTypedSubject({ ...subject(2), commandText: text } as TypedSubject), /credential-shaped/, JSON.stringify(text));
+      assert.ok(textContainsCredentialMaterial(text), JSON.stringify(text));
+    }
+  });
+
+  it('ends the value where the shell word ends, and keeps what follows', () => {
+    assert.equal(redactText(`--password "${HEAD} ${TAIL}" --verbose  done`), '--password [REDACTED] --verbose  done');
+    // The second pass's labelled-secret shape also takes `password=`, as it does for an unquoted inline value.
+    assert.equal(redactText(`--password="${HEAD} ${TAIL}" next`), '--[REDACTED] next');
+    assert.equal(redactText(`DATABASE_URL='${HEAD} ${TAIL}'  npm test`), 'DATABASE_URL=[REDACTED]  npm test');
+  });
+
+  it('reads no quote outside a secret value: an apostrophe in prose changes nothing', () => {
+    assert.equal(redactText("it's the user's --password secretvalue, isn't it"), "it's the user's --password [REDACTED] isn't it");
+    assert.equal(redactText("the user's \"quoted\" words stay"), "the user's \"quoted\" words stay");
+    assert.equal(redactText('a "quoted phrase" and --verbose'), 'a "quoted phrase" and --verbose');
+  });
+});
+
 describe('journal-t7 · the verifier reads the T7 acts (C7, C9; T7-COMMAND-ID B1, B2)', () => {
   it('passes the committed T7 chain under every rule', () => {
     const records = loadChain();

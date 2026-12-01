@@ -303,37 +303,125 @@ export function redactArgv(argv: readonly string[]): string[] {
 }
 
 /**
+ * The end, in `text`, of the one shell word that starts at `from`: the first
+ * whitespace that is neither quoted nor escaped, or the end of the text. A
+ * backslash outside single quotes escapes the next character; `'` quotes to
+ * the next `'`; `"` quotes to the next `"` that no backslash escapes. A quote
+ * left open runs to the end of the text, so a value whose quoting is broken
+ * is redacted to the end rather than cut short.
+ */
+function shellWordEnd(text: string, from: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i] as string;
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (c === '\\') {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (/\s/.test(c)) return i;
+  }
+  return text.length;
+}
+
+/** Where a secret's value starts inside a word, or -1: after a secret env key's `=`, or a secret-bearing flag's inline `=`. */
+function inlineValueStart(word: string): number {
+  const eq = word.indexOf('=');
+  if (eq > 0 && SECRET_ENV_KEYS.has(word.slice(0, eq))) return eq + 1;
+  const inline = SECRET_BEARING_FLAG_INLINE.exec(word);
+  return inline ? inline[0].length : -1;
+}
+
+/**
+ * Free text split into words, as `redactText` and
+ * `textContainsCredentialMaterial` both read it. `parts` alternates word and
+ * whitespace (`String.split(/(\s+)/)`, so words are at even indices and may
+ * be empty at either end); `words` lists each word's text and `spans` the
+ * range of `parts` it covers. A word is a run of non-whitespace, except a
+ * secret's value: the value of a secret env binding or of a secret-bearing
+ * flag written inline, and the word after a secret-bearing flag that
+ * `redactArgv` takes as its value (one not starting with `-`), each runs as
+ * one shell word from where it starts (`shellWordEnd`), so a quoted or
+ * escaped value that holds whitespace is one word, not several. Nothing else
+ * is read as shell: an apostrophe in prose starts no quote.
+ */
+function textWords(value: string): { parts: string[]; words: string[]; spans: Array<[number, number]> } {
+  const parts = value.split(/(\s+)/);
+  const words: string[] = [];
+  const spans: Array<[number, number]> = [];
+  // The offset in `value` where each part starts.
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const part of parts) {
+    offsets.push(offset);
+    offset += part.length;
+  }
+  /** The span from the word at `first` to the word whose part ends where the shell word from `start` ends. */
+  const spanTo = (first: number, start: number): number => {
+    const end = shellWordEnd(value, start);
+    let last = first;
+    while (last + 2 < parts.length && (offsets[last] as number) + (parts[last] as string).length < end) last += 2;
+    return last;
+  };
+  let afterFlag = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    if (parts[i] === '') continue;
+    const word = parts[i] as string;
+    let last = i;
+    if (afterFlag && !word.startsWith('-')) {
+      last = spanTo(i, offsets[i] as number);
+      afterFlag = false;
+    } else {
+      afterFlag = false;
+      const valueAt = inlineValueStart(word);
+      if (valueAt >= 0) last = spanTo(i, (offsets[i] as number) + valueAt);
+      else if (SECRET_BEARING_FLAG.test(word)) afterFlag = true;
+    }
+    words.push(parts.slice(i, last + 1).join(''));
+    spans.push([i, last]);
+    i = last;
+  }
+  return { parts, words, spans };
+}
+
+/**
  * Redact a free-text value for a journal-bound record — a command line, a
  * summary, a path, an answer — before its bytes are formed (contract §13
  * C2). Two passes, both deterministic, so a Gateway and the control plane
  * that redact one value reach one digest:
  *
- * 1. split the value into words at every run of whitespace, keeping each
- *    run as it was, and redact the words as `redactArgv` redacts an argv (a
- *    secret env binding's value, the word after a secret-bearing flag or the
- *    value of one written inline, credential shapes within each word); the
- *    whitespace between two words is never itself a word, so the word after
- *    a flag is the next word whatever spacing separates them;
+ * 1. split the value into words as `textWords` does: at runs of whitespace,
+ *    except that a secret's value runs as one shell word, quoted or escaped
+ *    whitespace included; then redact the words as `redactArgv` redacts an
+ *    argv (a secret env binding's value, the word after a secret-bearing
+ *    flag or the value of one written inline, credential shapes within each
+ *    word). Whitespace between two words is never itself a word, so the word
+ *    after a flag is the next word whatever spacing separates them;
  * 2. redact the rejoined value as one string, so a shape that spans
  *    whitespace, such as `Bearer <value>`, is caught as a whole.
  */
 export function redactText(value: string): string {
-  const parts = value.split(/(\s+)/);
-  const at: number[] = [];
-  const words: string[] = [];
-  for (let i = 0; i < parts.length; i += 2) {
-    if (parts[i] !== '') {
-      at.push(i);
-      words.push(parts[i] as string);
-    }
-  }
+  const { parts, words, spans } = textWords(value);
   const redacted = redactArgv(words);
   if (redacted.length !== words.length) {
     throw new Error('redactArgv returned a different number of words than it was given');
   }
-  redacted.forEach((word, k) => {
-    parts[at[k] as number] = word;
-  });
+  // Each word replaces the parts it spans; the whitespace between words stays as written.
+  for (let k = spans.length - 1; k >= 0; k--) {
+    const [first, last] = spans[k] as [number, number];
+    parts.splice(first, last - first + 1, redacted[k] as string);
+  }
   return redactString(parts.join(''));
 }
 
@@ -344,18 +432,19 @@ export function redactCommandLine(line: string): string {
 
 /**
  * True when free text still carries credential material, read as
- * `redactText` reads it: a credential shape anywhere in the value as one
- * string (markers removed); a word, the words split at runs of whitespace,
- * that `containsCredentialMaterial` flags (a credential shape, or a secret
- * env binding whose value survived); a secret-bearing flag written inline
- * whose value survived; or a secret-bearing flag followed by a word that
+ * `redactText` reads it (`textWords`): a credential shape anywhere in the
+ * value as one string (markers removed); a word that
+ * `containsCredentialMaterial` flags (a credential shape, or a secret env
+ * binding whose value survived); a secret-bearing flag written inline whose
+ * value survived; or a secret-bearing flag followed by a word that
  * `redactArgv` would take as its value (one not starting with `-`) and that
- * survived. `redactText`'s output never satisfies any of these, so redacting
- * first always yields text this accepts.
+ * survived. A secret's value is read as one shell word, so a quoted value
+ * that holds whitespace is read whole. `redactText`'s output never satisfies
+ * any of these, so redacting first always yields text this accepts.
  */
 export function textContainsCredentialMaterial(value: string): boolean {
   if (guardStillFinds(value)) return true;
-  const words = value.split(/\s+/).filter((word) => word !== '');
+  const { words } = textWords(value);
   if (containsCredentialMaterial(words)) return true;
   for (let i = 0; i < words.length; i++) {
     const word = words[i] as string;

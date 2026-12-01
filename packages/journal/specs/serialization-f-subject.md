@@ -39,22 +39,32 @@ formed (§13 C2), by `redactText` in `packages/journal/src/redact.ts`, in
 two passes:
 
 1. the value is split into words at every run of whitespace, each run kept
-   as it was, and the words are redacted as `redactArgv` redacts an argv:
-   a secret env binding's value, the word after a secret-bearing flag
-   (`--password <value>`, `--token <value>` and the rest of that set) or the
-   value of one written inline (`--password=<value>`), and credential
-   shapes within each word. Whitespace is never itself a word, so the word
-   after a flag is the next word whatever spacing separates them;
+   as it was, except that a secret's value is one word however much
+   whitespace it holds: the value of a secret env binding
+   (`DATABASE_URL=<value>`), of a secret-bearing flag written inline
+   (`--password=<value>`), and the word after a secret-bearing flag
+   (`--password <value>`, `--token <value>` and the rest of that set) that
+   is taken as its value each run as one shell word from where they start,
+   to the first whitespace that is neither quoted nor escaped (a backslash
+   escapes the next character outside single quotes; `'` quotes to the next
+   `'`; `"` quotes to the next unescaped `"`; a quote left open runs to the
+   end of the value). Nothing else is read as shell, so an apostrophe in
+   prose starts no quote. The words are redacted as `redactArgv` redacts an
+   argv: a secret env binding's value, the word after a secret-bearing flag
+   or the value of one written inline, and credential shapes within each
+   word. Whitespace is never itself a word, so the word after a flag is the
+   next word whatever spacing separates them;
 2. the rejoined value is redacted as one string, so a credential shape that
    spans whitespace, such as `Bearer <value>`, is caught whole.
 
 The function is deterministic, so the Gateway and the control plane,
 redacting one value, reach one digest. The encoder refuses any free-text
 value in which `textContainsCredentialMaterial` still finds credential
-material, read the same way: a credential shape in the whole value; a
-word that `containsCredentialMaterial` flags; a secret-bearing flag
-written inline with a surviving value; or a secret-bearing flag followed
-by a surviving word that `redactArgv` would take as its value. What
+material, read the same way, a secret's value as one word: a credential
+shape in the whole value; a word that `containsCredentialMaterial` flags;
+a secret-bearing flag written inline with a surviving value; or a
+secret-bearing flag followed by a surviving word that `redactArgv` would
+take as its value. What
 `redactText` returns never trips it, so redacting first always yields
 text the encoder accepts, and an unredacted value cannot reach the bytes.
 A value that begins with `-` after a secret-bearing flag is not taken as
