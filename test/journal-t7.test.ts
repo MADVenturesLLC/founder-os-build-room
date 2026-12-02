@@ -30,10 +30,12 @@ import {
   encodeDecisionRecordRowV2,
   encodeTypedSubject,
   journalRowSpec,
-  redactAnswer,
   redactArgv,
   redactCommandLine,
-  redactSubject,
+  WITHHELD_TEXT,
+  textNeedsWithholding,
+  withholdSubject,
+  withholdText,
   redactText,
   subjectDigest,
   t7ChainDefect,
@@ -189,13 +191,22 @@ describe('journal-t7 · spec (f) subjects and answers', () => {
     assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text: `use ${PAT}` }), /credential-shaped/);
   });
 
-  it('redacts before encoding, and the bytes hold no seeded credential', () => {
+  it('withholds a field whole before encoding, and refuses an answer, so the bytes hold no seeded credential', () => {
     const dirty = { ...subject(2), commandText: `GITHUB_TOKEN=${PAT}  npm  publish --token ${PAT}` } as TypedSubject;
-    const clean = redactSubject(dirty);
+    const clean = withholdSubject(dirty);
+    assert.equal(clean.subjectType === 'command' && clean.actionKind === 'shell' ? clean.commandText : '', WITHHELD_TEXT);
     const bytes = Buffer.from(encodeTypedSubject(clean)).toString('latin1');
     assert.ok(!bytes.includes(PAT), 'a seeded credential reached the subject bytes');
-    const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text: `rotate ${PAT} first` });
-    assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(PAT));
+    assert.ok(textNeedsWithholding(`rotate ${PAT} first`));
+    assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text: `rotate ${PAT} first` }), /credential-shaped/);
+  });
+
+  it('carries a field that needs no redaction exactly as given, and the marker passes its own test', () => {
+    assert.equal(textNeedsWithholding(WITHHELD_TEXT), false);
+    assert.equal(withholdText("it's npm  run build --verbose"), "it's npm  run build --verbose");
+    const kept = withholdSubject({ ...subject(0), summary: 'a write outside scope', paths: ['docs/a.md', `x/${PAT}`] } as TypedSubject);
+    assert.deepEqual(kept.subjectType === 'decision' ? [kept.summary, ...kept.paths] : [], ['a write outside scope', 'docs/a.md', WITHHELD_TEXT]);
+    assert.doesNotThrow(() => encodeTypedSubject(kept));
   });
 
   it('keeps a command line spacing while redacting it, deterministically', () => {
@@ -241,12 +252,10 @@ describe('journal-t7 · a secret-bearing flag value never reaches the bytes (Tie
     }
   });
 
-  it('redacts each through the constructors, whatever whitespace separates flag and value', () => {
+  it('withholds each through the constructor, whatever whitespace separates flag and value', () => {
     for (const text of flagged) {
-      const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text });
-      assert.ok(!answer.text.includes(VALUE), JSON.stringify(answer.text));
-      assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(VALUE));
-      const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+      assert.ok(textNeedsWithholding(text), JSON.stringify(text));
+      const shell = withholdSubject({ ...subject(2), commandText: text } as TypedSubject);
       assert.ok(!Buffer.from(encodeTypedSubject(shell)).toString('latin1').includes(VALUE));
     }
   });
@@ -302,16 +311,15 @@ describe('journal-t7 · a quoted or escaped secret value is one value (confirmat
     `run --api-key "${HEAD}\t${TAIL}" --verbose`,
   ];
 
-  it('redacts the whole value, quotes and all, and the encoders accept the result', () => {
+  it('redacts the whole value, quotes and all, and the subject withholds it', () => {
     for (const text of quoted) {
       const once = redactText(text);
       assert.ok(!once.includes(HEAD) && !once.includes(TAIL), `${JSON.stringify(text)} -> ${JSON.stringify(once)}`);
       assert.equal(textContainsCredentialMaterial(once), false, JSON.stringify(once));
-      const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+      const shell = withholdSubject({ ...subject(2), commandText: text } as TypedSubject);
       const bytes = Buffer.from(encodeTypedSubject(shell)).toString('latin1');
       assert.ok(!bytes.includes(HEAD) && !bytes.includes(TAIL), JSON.stringify(text));
-      const answer = redactAnswer({ ...ANSWER_VECTOR_INPUT, text });
-      assert.ok(!Buffer.from(encodeDecisionAnswer(answer)).toString('latin1').includes(TAIL));
+      assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text }), /credential-shaped/);
     }
   });
 
@@ -346,7 +354,7 @@ describe('journal-t7 · every range is found in the text as written (second conf
   it('catches a shape that spans whitespace even where a flag takes its first word', () => {
     const text = '--password Bearer fixtureabcdefghijklmn';
     assert.equal(redactText(text), '--password [REDACTED]');
-    const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+    const shell = withholdSubject({ ...subject(2), commandText: text } as TypedSubject);
     assert.ok(!Buffer.from(encodeTypedSubject(shell)).toString('latin1').includes('fixtureabcdefghijklmn'));
   });
 
@@ -355,7 +363,32 @@ describe('journal-t7 · every range is found in the text as written (second conf
     const once = redactText(text);
     assert.equal(textContainsCredentialMaterial(once), false, once);
     assert.ok(!once.includes('fixture'), once);
-    assert.doesNotThrow(() => encodeTypedSubject(redactSubject({ ...subject(2), commandText: text } as TypedSubject)));
+    assert.doesNotThrow(() => encodeTypedSubject(withholdSubject({ ...subject(2), commandText: text } as TypedSubject)));
+  });
+});
+
+describe('journal-t7 · a field is shown exactly as given, or withheld (third confirmation, two P2 at ee7e475)', () => {
+  it('withholds a command whose redaction would drop a word, rather than show part of it', () => {
+    const text = 'before --password= npm test';
+    assert.ok(textNeedsWithholding(text));
+    const shell = withholdSubject({ ...subject(2), commandText: text } as TypedSubject);
+    assert.equal(shell.subjectType === 'command' && shell.actionKind === 'shell' ? shell.commandText : '', WITHHELD_TEXT);
+  });
+
+  it('withholds a value whose overlapping labels redaction cannot both match, and refuses it as an answer', () => {
+    const text = 'before password=token: fixtureOnly after';
+    assert.ok(textNeedsWithholding(text));
+    const shell = withholdSubject({ ...subject(2), commandText: text } as TypedSubject);
+    assert.ok(!Buffer.from(encodeTypedSubject(shell)).toString('latin1').includes('fixtureOnly'));
+    const summary = withholdSubject({ ...subject(0), summary: text } as TypedSubject);
+    assert.ok(!Buffer.from(encodeTypedSubject(summary)).toString('latin1').includes('fixtureOnly'));
+    assert.throws(() => encodeDecisionAnswer({ ...ANSWER_VECTOR_INPUT, text }), /credential-shaped/);
+  });
+
+  it('refuses at the encoder any free text redaction would change, already-redacted text included', () => {
+    for (const text of ['before [REDACTED] fixtureOnly password=x', '--password=fixture', 'DATABASE_URL=x']) {
+      assert.throws(() => encodeTypedSubject({ ...subject(2), commandText: text } as TypedSubject), /credential-shaped/, text);
+    }
   });
 });
 
@@ -426,6 +459,9 @@ describe('journal-t7 · a generated battery: no planted secret survives, and red
       for (const secret of planted) {
         assert.ok(!once.includes(secret), `${secret} survives in ${JSON.stringify(once)} from ${JSON.stringify(text)}`);
       }
+      // What a subject carries: the text as given only where it holds no planted secret.
+      const carried = withholdText(text);
+      assert.ok(planted.length === 0 ? carried === text || carried === WITHHELD_TEXT : carried === WITHHELD_TEXT, JSON.stringify(text));
       assert.equal(redactText(text), once, 'deterministic');
     }
     // The whole-value fallback is a net, not the mechanism: outside a private key's tail, no text falls back to it.

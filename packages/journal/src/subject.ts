@@ -12,13 +12,17 @@
  * the same spec, as its own form, so no subject's bytes can equal an
  * answer's.
  *
- * Redaction runs before the bytes are formed (§13 C2): every free-text field
- * passes `redactText` first, and the bytes are of the redacted text. A
- * caller that redacts first and hands in text that carried credential material gets the
- * redacted form encoded, never the original: `redactSubject` and
- * `redactAnswer` are the constructors callers use, and the encoders refuse
- * a value in which `textContainsCredentialMaterial` still finds credential
- * material, so an unredacted value cannot reach the bytes by another path.
+ * Redaction runs before the bytes are formed (§13 C2), as withholding: a
+ * free-text field is carried exactly as given, or not at all
+ * (FOUNDER-ACT-20261201-BR-PHASE5-STEP3 review; the Founder's answer of
+ * 2026-12-02 in the builder's session, "Withhold whole field"). Where
+ * `redactText` would change a value in any way, the value may carry
+ * credential material, and a subject carries the fixed `WITHHELD_TEXT` in
+ * its place (`withholdSubject`, the constructor callers use); the Founder is
+ * never shown part of a command, nor any part of a secret. The Founder's
+ * answer is never altered: an answer redaction would change is refused. The
+ * encoders refuse every free-text value redaction would change, so nothing
+ * else can reach the bytes by another path.
  *
  * The subject names its room and the Builder command it arose in, so one
  * request's digest cannot stand for another room's or another command's.
@@ -34,7 +38,7 @@ import {
   stringField,
 } from './bytes.js';
 import type { LifecycleEventRef } from './event-row.js';
-import { redactText, textContainsCredentialMaterial } from './redact.js';
+import { redactText } from './redact.js';
 
 export const SPEC_ID_F = 'BRJ:f:1';
 
@@ -147,10 +151,14 @@ function requireNonEmpty(field: string, value: unknown): asserts value is string
   if (value.trim() === '') throw new RangeError(`${field} must be non-empty`);
 }
 
-/** A free-text value must already be redacted: credential material never reaches the bytes (§13 C2). */
-function requireRedacted(field: string, value: string): void {
-  if (textContainsCredentialMaterial(value)) {
-    throw new RangeError(`${field} still carries credential-shaped material: redaction runs before the bytes are formed`);
+/**
+ * A free-text value the bytes may carry: one `redactText` would leave as it
+ * is. Any other may carry credential material, and is withheld or refused
+ * before the bytes are formed (§13 C2).
+ */
+function requireShowable(field: string, value: string): void {
+  if (textNeedsWithholding(value)) {
+    throw new RangeError(`${field} carries credential-shaped material: a free-text field is carried exactly as given, or withheld`);
   }
 }
 
@@ -178,11 +186,11 @@ function validateSubject(subject: TypedSubject): void {
       throw new RangeError(`not a decision reason ${SPEC_ID_F} encodes: ${String(subject.reason)}`);
     }
     requireNonEmpty('summary', subject.summary);
-    requireRedacted('summary', subject.summary);
+    requireShowable('summary', subject.summary);
     requireStringArray('paths', subject.paths);
     for (const path of subject.paths) {
       requireNonEmpty('paths[]', path);
-      requireRedacted('paths[]', path);
+      requireShowable('paths[]', path);
     }
     shape = allowed.decision;
   } else if (subject.subjectType === 'command') {
@@ -191,11 +199,11 @@ function validateSubject(subject: TypedSubject): void {
         throw new RangeError(`a held shell command's category is write, git, network or shell: ${String(subject.category)}`);
       }
       requireNonEmpty('command_text', subject.commandText);
-      requireRedacted('command_text', subject.commandText);
+      requireShowable('command_text', subject.commandText);
       shape = allowed.shell;
     } else if (subject.actionKind === 'network') {
       requireNonEmpty('destination', subject.destination);
-      requireRedacted('destination', subject.destination);
+      requireShowable('destination', subject.destination);
       shape = allowed.network;
     } else {
       throw new RangeError(`not a command action kind: ${String((subject as { actionKind?: unknown }).actionKind)}`);
@@ -254,7 +262,7 @@ function validateAnswer(answer: DecisionAnswer): void {
   requireNonEmpty('request_ref.room_id', answer.requestRef?.roomId);
   requireNonEmpty('request_ref.event_id', answer.requestRef?.eventId);
   requireNonEmpty('text', answer.text);
-  requireRedacted('text', answer.text);
+  requireShowable('text', answer.text);
   for (const key of Object.keys(answer)) {
     if (key !== 'requestRef' && key !== 'text' && (answer as unknown as Record<string, unknown>)[key] !== undefined) {
       throw new RangeError(`an answer carries no ${key} (spec (f))`);
@@ -278,20 +286,36 @@ export function answerDigest(answer: DecisionAnswer): string {
   return sha256Hex(encodeDecisionAnswer(answer));
 }
 
-/** Redact every free-text field of a subject, then return it: the constructor callers use (§13 C2). */
-export function redactSubject(subject: TypedSubject): TypedSubject {
+/** What a subject carries in place of a free-text value that may hold credential material. */
+export const WITHHELD_TEXT = '[withheld: credential material]';
+
+/**
+ * True when `redactText` would change `value` in any way: the value carries,
+ * or may carry, credential material, so it is withheld from a subject and
+ * refused as an answer.
+ */
+export function textNeedsWithholding(value: string): boolean {
+  return redactText(value) !== value;
+}
+
+/** `value` exactly as given, or `WITHHELD_TEXT` when redaction would change it. */
+export function withholdText(value: string): string {
+  return textNeedsWithholding(value) ? WITHHELD_TEXT : value;
+}
+
+/**
+ * Withhold every free-text field of a subject that may carry credential
+ * material, then return it: the constructor callers use (§13 C2). Each
+ * field is withheld whole, never in part, and each path on its own.
+ */
+export function withholdSubject(subject: TypedSubject): TypedSubject {
   if (subject.subjectType === 'decision') {
-    return { ...subject, summary: redactText(subject.summary), paths: subject.paths.map((p) => redactText(p)) };
+    return { ...subject, summary: withholdText(subject.summary), paths: subject.paths.map((p) => withholdText(p)) };
   }
   if (subject.subjectType === 'command') {
     return subject.actionKind === 'shell'
-      ? { ...subject, commandText: redactText(subject.commandText) }
-      : { ...subject, destination: redactText(subject.destination) };
+      ? { ...subject, commandText: withholdText(subject.commandText) }
+      : { ...subject, destination: withholdText(subject.destination) };
   }
   return subject;
-}
-
-/** Redact an answer's text, then return it. */
-export function redactAnswer(answer: DecisionAnswer): DecisionAnswer {
-  return { ...answer, text: redactText(answer.text) };
 }

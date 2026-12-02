@@ -31,54 +31,58 @@ A T6 request is in the lifecycle log, not the chain (§13 C4); the chain
 covers it through the T7 act that answers it, whose row carries
 `subject_digest` (spec (d) v2).
 
-## Redaction runs before the bytes are formed
+## A free-text field is carried exactly as given, or withheld
+
+Redaction runs before the bytes are formed (§13 C2) as withholding, under
+the Founder's answer of 2026-12-02 in the builder's session ("Withhold
+whole field"), given after four Tier-2 runs of the pull request that adds
+this spec each found partial redaction of free text either keeping part of
+a secret or hiding part of a command the Founder is asked to approve.
 
 Every free-text field (`summary`, each of `paths`, `command_text`,
-`destination`, the answer's `text`) is redacted before its bytes are
-formed (§13 C2), by `redactText` in `packages/journal/src/redact.ts`.
+`destination`, the answer's `text`) is carried exactly as given, or not at
+all:
 
-**How the value is read.** The value is read as words separated by
-whitespace, except that a secret's value is one word however much
-whitespace it holds: the value of a secret env binding
-(`DATABASE_URL=<value>`), of a secret-bearing flag written inline
-(`--password=<value>`), and the word after a secret-bearing flag
-(`--password <value>`, `--token <value>` and the rest of that set) that
-`redactArgv` takes as its value (one not starting with `-`). Each of those
-runs as one shell word from where it starts to the first whitespace that is
-neither quoted nor escaped: a backslash escapes the next character outside
-single quotes; `'` quotes to the next `'`; `"` quotes to the next unescaped
-`"`; a quote left open runs to the end of the value. The next word starts
-where that one ends. Nothing else is read as shell, so an apostrophe in
+- a subject's field is carried as given only where `redactText`
+  (`packages/journal/src/redact.ts`, below) would leave it unchanged;
+  otherwise the subject carries the fixed text
+  `[withheld: credential material]` in its place (`withholdSubject`; each
+  path on its own). The Founder is never shown part of a command, nor any
+  part of a secret: a command whose text is withheld is one to deny;
+- the Founder's answer is never altered: an answer `redactText` would
+  change is refused, and the act with it;
+- the encoders refuse any free-text value `redactText` would change, so no
+  other value can reach the bytes by another path. The withheld text is one
+  it leaves unchanged.
+
+`redactText` is used only to decide this; no partly redacted text is ever
+encoded. Both are deterministic, so the Gateway and the control plane,
+handling one value, reach one digest.
+
+**How `redactText` reads a value.** As words separated by whitespace,
+except that a secret's value is one word however much whitespace it holds:
+the value of a secret env binding (`DATABASE_URL=<value>`), of a
+secret-bearing flag written inline (`--password=<value>`), and the word
+after a secret-bearing flag (`--password <value>`, `--token <value>` and
+the rest of that set) that `redactArgv` takes as its value (one not
+starting with `-`). Each of those runs as one shell word from where it
+starts to the first whitespace that is neither quoted nor escaped: a
+backslash escapes the next character outside single quotes; `'` quotes to
+the next `'`; `"` quotes to the next unescaped `"`; a quote left open runs
+to the end of the value. Nothing else is read as shell, so an apostrophe in
 prose starts no quote.
 
-**What is redacted.** Every range below is found in the value as written,
-never in a partly redacted copy, and their union is replaced, overlapping
-ranges by one marker (as `FOUNDER-ACT-20261113-BR-JOURNAL-REDACTION-UNION`
-B1 does for one string):
+**What `redactText` changes.** The union of these ranges, each found in the
+value as written: every match of every credential shape in the whole value;
+each secret's value, read as above; and, within every other word, what
+`redactArgv` redacts there. If `textContainsCredentialMaterial` still finds
+credential material in the result, the whole value is redacted. A value is
+withheld or refused when any of this would change it.
 
-1. every match of every credential shape in the whole value, so a shape
-   that spans whitespace, such as `Bearer <value>`, is caught whole even
-   where a flag takes its first word;
-2. each secret's value, read as above;
-3. within every other word, what `redactArgv` redacts in it: each shape's
-   matches, or the whole word where the guard would still find a shape in
-   what those leave.
-
-If `textContainsCredentialMaterial` still finds credential material in the
-result, the whole value is redacted, as `redactString` does for one string
-(Amendment 1 of that act, V3).
-
-**The guard.** The encoder refuses any free-text value in which
-`textContainsCredentialMaterial` finds credential material, reading the
-value the same way: a credential shape in the whole value; a word that
-`containsCredentialMaterial` flags; a secret-bearing flag written inline
-with a surviving value; or a surviving value after a secret-bearing flag.
-`redactText` returns no value the guard refuses, by its last step, so
-redacting first always yields text the encoder accepts, and an unredacted
-value cannot reach the bytes. Both functions are deterministic, so the
-Gateway and the control plane, redacting one value, reach one digest. A
-word that begins with `-` after a secret-bearing flag is not taken as the
-flag's value, by either function, as `redactArgv` has never taken it.
+**Stated limit.** Credential material that matches no shape and follows no
+secret-bearing flag or secret env key is not recognised, and a field
+holding only such material is carried as given. Withholding does not widen
+what is recognised; it removes partial redaction.
 
 ## Byte primitives
 
@@ -102,12 +106,12 @@ matrix, so the grammar is positional and total.
 | `0x03` | `room_id` | string | required, non-empty; the lifecycle room the request is of |
 | `0x04` | `command_id` | string | required, non-empty; the Builder command the request arose in (§13 C2, C3) |
 | `0x05` | `reason` | string | `decision` only, required; one of the reasons below |
-| `0x06` | `summary` | string | `decision` only, required, non-empty; redacted |
-| `0x07` | `paths` | array | `decision` only, required, may be empty; worktree-relative paths, each non-empty, redacted |
+| `0x06` | `summary` | string | `decision` only, required, non-empty; as given, or withheld |
+| `0x07` | `paths` | array | `decision` only, required, may be empty; worktree-relative paths, each non-empty, each as given or withheld |
 | `0x08` | `action_kind` | string | `command` only, required; `shell` or `network` |
 | `0x09` | `category` | string | `command` with `action_kind` `shell` only, required; `write`, `git`, `network` or `shell` |
-| `0x0a` | `command_text` | string | `command` with `action_kind` `shell` only, required, non-empty; redacted |
-| `0x0b` | `destination` | string | `command` with `action_kind` `network` only, required, non-empty; redacted |
+| `0x0a` | `command_text` | string | `command` with `action_kind` `shell` only, required, non-empty; as given, or withheld |
+| `0x0b` | `destination` | string | `command` with `action_kind` `network` only, required, non-empty; as given, or withheld |
 | `0x0c` | `token_ceiling` | string | `ceiling` only, required; canonical ASCII decimal, at least 1 |
 | `0x0d` | `tokens_spent` | string | `ceiling` only, required; canonical ASCII decimal |
 | `0x0e` | `tokens_reserved` | string | `ceiling` only, required; canonical ASCII decimal |
@@ -149,7 +153,7 @@ ceiling (spec (d) v2, `0x0e`).
 | --- | --- | --- | --- |
 | `0x01` | `form` | string | required; always `answer` |
 | `0x10` | `request_ref` | pair | required; (`room_id`, `event_id`) of the `decision.requested` answered |
-| `0x11` | `text` | string | required, non-empty; the answer, redacted |
+| `0x11` | `text` | string | required, non-empty; the answer as given (an answer redaction would change is refused) |
 
 The `form` field is the first field of both forms, so a subject's bytes
 and an answer's bytes never coincide, and neither digest can stand for
