@@ -302,6 +302,174 @@ export function redactArgv(argv: readonly string[]): string[] {
   return out;
 }
 
+/**
+ * The end, in `text`, of the one shell word that starts at `from`: the first
+ * whitespace that is neither quoted nor escaped, or the end of the text. A
+ * backslash outside single quotes escapes the next character; `'` quotes to
+ * the next `'`; `"` quotes to the next `"` that no backslash escapes. A quote
+ * left open runs to the end of the text, so a value whose quoting is broken
+ * is redacted to the end rather than cut short.
+ */
+function shellWordEnd(text: string, from: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i] as string;
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (c === '\\') {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (/\s/.test(c)) return i;
+  }
+  return text.length;
+}
+
+/** Where a secret's value starts inside a word, or -1: after a secret env key's `=`, or a secret-bearing flag's inline `=`. */
+function inlineValueStart(word: string): number {
+  const eq = word.indexOf('=');
+  if (eq > 0 && SECRET_ENV_KEYS.has(word.slice(0, eq))) return eq + 1;
+  const inline = SECRET_BEARING_FLAG_INLINE.exec(word);
+  return inline ? inline[0].length : -1;
+}
+
+/**
+ * One token of free text, as offsets into the text as written. `word` is a
+ * run of non-whitespace. `inline` is a word that binds a secret env key or
+ * writes a secret-bearing flag inline; its value starts at `valueStart`.
+ * `flagValue` is the word after a secret-bearing flag that `redactArgv`
+ * takes as its value (one not starting with `-`).
+ */
+interface TextToken {
+  readonly kind: 'word' | 'inline' | 'flagValue';
+  readonly start: number;
+  readonly end: number;
+  readonly valueStart?: number;
+}
+
+const WHITESPACE = /\s/;
+
+/**
+ * Free text as `redactText` and `textContainsCredentialMaterial` both read
+ * it, by offsets into the text as written: words separated by whitespace,
+ * except that a secret's value (an `inline` value, or a `flagValue`) runs as
+ * one shell word from where it starts to where `shellWordEnd` ends it, and
+ * the next token starts there. Nothing else is read as shell: an apostrophe
+ * in prose starts no quote.
+ */
+function textTokens(value: string): TextToken[] {
+  const tokens: TextToken[] = [];
+  let afterFlag = false;
+  let i = 0;
+  while (i < value.length) {
+    while (i < value.length && WHITESPACE.test(value[i] as string)) i += 1;
+    if (i >= value.length) break;
+    if (afterFlag && value[i] !== '-') {
+      const end = shellWordEnd(value, i);
+      tokens.push({ kind: 'flagValue', start: i, end });
+      afterFlag = false;
+      i = end;
+      continue;
+    }
+    afterFlag = false;
+    let wordEnd = i;
+    while (wordEnd < value.length && !WHITESPACE.test(value[wordEnd] as string)) wordEnd += 1;
+    const word = value.slice(i, wordEnd);
+    const at = inlineValueStart(word);
+    if (at >= 0) {
+      const end = Math.max(wordEnd, shellWordEnd(value, i + at));
+      tokens.push({ kind: 'inline', start: i, end, valueStart: i + at });
+      i = end;
+      continue;
+    }
+    if (SECRET_BEARING_FLAG.test(word)) afterFlag = true;
+    tokens.push({ kind: 'word', start: i, end: wordEnd });
+    i = wordEnd;
+  }
+  return tokens;
+}
+
+/**
+ * Redact a free-text value for a journal-bound record — a command line, a
+ * summary, a path, an answer — before its bytes are formed (contract §13
+ * C2). Deterministic, so a Gateway and the control plane that redact one
+ * value reach one digest. Every range below is found in the value as
+ * written, never in a partly redacted copy, and the union of them is
+ * replaced (as FOUNDER-ACT-20261113-BR-JOURNAL-REDACTION-UNION B1 does for
+ * one string):
+ *
+ * 1. every match of every shape in the whole value, so a shape that spans
+ *    whitespace, such as `Bearer <value>`, is caught whole;
+ * 2. each secret's value as `textTokens` reads it: the value of a secret env
+ *    binding or of a secret-bearing flag written inline, and the word after
+ *    a secret-bearing flag that `redactArgv` takes as its value, each one
+ *    shell word, quoted or escaped whitespace included;
+ * 3. within every other word, what `redactArgv` redacts in it: each shape's
+ *    matches, or the whole word when the guard would still find a shape in
+ *    what those leave.
+ *
+ * If `textContainsCredentialMaterial` still finds credential material in the
+ * result, the whole value is redacted, as `redactString` does for one string
+ * (Amendment 1 of that act, V3). So what this returns always passes that
+ * guard, and redacting first never refuses.
+ */
+export function redactText(value: string): string {
+  const ranges: Array<[number, number]> = matchedRanges(value);
+  for (const token of textTokens(value)) {
+    if (token.kind === 'flagValue') {
+      ranges.push([token.start, token.end]);
+    } else if (token.kind === 'inline') {
+      ranges.push([token.valueStart as number, token.end]);
+    } else {
+      const word = value.slice(token.start, token.end);
+      const inWord = matchedRanges(word);
+      if (guardStillFinds(replaceRanges(word, [...inWord]))) {
+        ranges.push([token.start, token.end]);
+      } else {
+        for (const [a, b] of inWord) ranges.push([token.start + a, token.start + b]);
+      }
+    }
+  }
+  const out = replaceRanges(value, ranges);
+  return textContainsCredentialMaterial(out) ? REDACTED : out;
+}
+
+/** A command line, redacted as `redactText` redacts free text. */
+export function redactCommandLine(line: string): string {
+  return redactText(line);
+}
+
+/**
+ * True when free text still carries credential material, read as
+ * `redactText` reads it (`textTokens`): a credential shape anywhere in the
+ * value (markers removed); a word that `containsCredentialMaterial` flags (a
+ * credential shape, or a secret env binding whose value survived); a
+ * secret-bearing flag written inline whose value survived; or a value after
+ * a secret-bearing flag that survived. `redactText`'s output never satisfies
+ * any of these.
+ */
+export function textContainsCredentialMaterial(value: string): boolean {
+  if (guardStillFinds(value)) return true;
+  const tokens = textTokens(value);
+  if (containsCredentialMaterial(tokens.map((token) => value.slice(token.start, token.end)))) return true;
+  for (const token of tokens) {
+    if (token.kind === 'word') continue;
+    const from = token.kind === 'inline' ? (token.valueStart as number) : token.start;
+    if (withoutMarkers(value.slice(from, token.end)).length > 0) return true;
+  }
+  return false;
+}
+
 /** Every redaction marker removed, so detection sees only what survived. */
 function withoutMarkers(value: string): string {
   return value.split(REDACTED).join('');

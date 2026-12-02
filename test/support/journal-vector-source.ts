@@ -1,6 +1,6 @@
 /**
  * Golden-vector inputs and builders for the §6.2 serialization contracts
- * (a) to (e). The INPUTS here are hand-authored synthetic values (clearly
+ * (a) to (f). The INPUTS here are hand-authored synthetic values (clearly
  * fake, no credential-shaped material); every canonical byte string and
  * every hash in a built vector object is produced by the implementation,
  * never hand-authored (contract §6.2).
@@ -19,18 +19,28 @@ import {
   SPEC_ID_C,
   SPEC_ID_C2,
   SPEC_ID_D,
+  SPEC_ID_D2,
   SPEC_ID_E,
+  SPEC_ID_F,
+  answerDigest,
   chainHash,
   encodeBindingRecordRow,
   encodeCommandEventRow,
   encodeCommandEventRowAs,
+  encodeDecisionAnswer,
   encodeDecisionRecordRow,
+  encodeDecisionRecordRowV2,
   encodeEnvelope,
+  encodeTypedSubject,
   encodePlanDoc,
   envelopeDigest,
   planHash,
   sha256Hex,
+  subjectDigest,
   type BindingRecordRow,
+  type DecisionAnswer,
+  type DecisionRecordRowV2,
+  type TypedSubject,
   type CanonicalDocument,
   type CommandEventRow,
   type CommandRowSpec,
@@ -828,6 +838,359 @@ export function buildChainBindingVectorFile(): object {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Step 3: spec (f) subjects and answers, spec (d) v2 rows, and a chain that
+// moves its decision rows from BRJ:d:1 to BRJ:d:2 (contract §6.2, §13 C2,
+// C5, G2; FOUNDER-RULING-20261117-BR-T7-COMMAND-ID).
+
+const TC = (second: string): string => `2026-12-01T12:00:${second}.000000Z`;
+export const T7_ROOM = 'aaaaaaaa-0000-4000-8000-000000000401';
+
+/** Typed subjects of each type and kind. Free text is synthetic and already free of credential shapes. */
+export const SUBJECT_VECTOR_INPUTS: readonly { readonly name: string; readonly subject: TypedSubject }[] = [
+  {
+    name: 'decision: MATERIAL_PLAN_DRIFT with the paths outside scope',
+    subject: {
+      subjectType: 'decision',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      reason: 'MATERIAL_PLAN_DRIFT',
+      summary: 'The build wrote outside the approved scope paths.',
+      paths: ['docs/outside.md', 'packages/other/é.ts'],
+    },
+  },
+  {
+    name: 'decision: MATERIAL_PLAN_DRIFT with no paths',
+    subject: {
+      subjectType: 'decision',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      reason: 'MATERIAL_PLAN_DRIFT',
+      summary: 'A material change from the approved plan.',
+      paths: [],
+    },
+  },
+  {
+    name: 'command: a held shell command sorted as write',
+    subject: {
+      subjectType: 'command',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      actionKind: 'shell',
+      category: 'write',
+      commandText: 'rm -rf build/cache',
+    },
+  },
+  {
+    name: 'command: a held shell command sorted as shell',
+    subject: {
+      subjectType: 'command',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      actionKind: 'shell',
+      category: 'shell',
+      commandText: 'python3  scripts/example.py --flag',
+    },
+  },
+  {
+    name: 'command: a network call to an allowlisted destination',
+    subject: {
+      subjectType: 'command',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      actionKind: 'network',
+      destination: 'https://registry.example.org/package',
+    },
+  },
+  {
+    name: 'ceiling: the per-room token ceiling reached',
+    subject: {
+      subjectType: 'ceiling',
+      roomId: T7_ROOM,
+      commandId: 'cmd_example_0402',
+      tokenCeiling: '200000',
+      tokensSpent: '150000',
+      tokensReserved: '50000',
+      tokensRequested: '0',
+    },
+  },
+];
+
+export const ANSWER_VECTOR_INPUT: DecisionAnswer = {
+  requestRef: { roomId: T7_ROOM, eventId: 'evt_example_0410' },
+  text: 'Continue within the approved plan; leave docs/outside.md as it was.',
+};
+
+export function buildSubjectVectorFile(): object {
+  const answerBytes = encodeDecisionAnswer(ANSWER_VECTOR_INPUT);
+  return {
+    spec: SPEC_ID_F,
+    generated_by: 'test/support/generate-journal-vectors.ts',
+    subjects: SUBJECT_VECTOR_INPUTS.map(({ name, subject }) => {
+      const bytes = encodeTypedSubject(subject);
+      return { name, input: subject, canonical_hex: hex(bytes), sha256: sha256Hex(bytes) };
+    }),
+    answers: [
+      {
+        name: "the Founder's answer to a decision.requested",
+        input: ANSWER_VECTOR_INPUT,
+        canonical_hex: hex(answerBytes),
+        sha256: sha256Hex(answerBytes),
+      },
+    ],
+  };
+}
+
+const subjectOf = (index: number): TypedSubject => (SUBJECT_VECTOR_INPUTS[index] as { subject: TypedSubject }).subject;
+
+/** Spec (d) v2 rows: the v1 events under v2, and each T7 act. */
+export const DECISION_V2_VECTOR_ROWS: readonly { readonly name: string; readonly row: DecisionRecordRowV2 }[] = [
+  {
+    name: 'plan.approved under BRJ:d:2, no T7 field',
+    row: {
+      seq: '1',
+      decision: 'plan.approved',
+      actorId: 'founder',
+      recordedState: 'PLAN_REVIEW',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0401',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0401' },
+      recordedAt: TC('01'),
+    },
+  },
+  {
+    name: 'founder.cancel before any plan under BRJ:d:2, plan_hash absent',
+    row: {
+      seq: '2',
+      decision: 'founder.cancel',
+      actorId: 'founder',
+      recordedState: 'SCOPED',
+      authorizationRef: 'auth_example_0402',
+      lifecycleEventRef: { roomId: 'aaaaaaaa-0000-4000-8000-000000000402', eventId: 'evt_example_0402' },
+      recordedAt: TC('02'),
+    },
+  },
+  {
+    name: 'decision.answered, with subject_digest and answer_digest',
+    row: {
+      seq: '3',
+      decision: 'decision.answered',
+      actorId: 'founder',
+      recordedState: 'BLOCKED_ON_FOUNDER',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0403',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0411' },
+      recordedAt: TC('03'),
+      requestRef: { roomId: T7_ROOM, eventId: 'evt_example_0410' },
+      subjectDigest: subjectDigest(subjectOf(0)),
+      answerDigest: answerDigest(ANSWER_VECTOR_INPUT),
+    },
+  },
+  {
+    name: 'command.approved for a held shell command',
+    row: {
+      seq: '4',
+      decision: 'command.approved',
+      actorId: 'founder',
+      recordedState: 'BLOCKED_ON_FOUNDER',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0404',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0413' },
+      recordedAt: TC('04'),
+      requestRef: { roomId: T7_ROOM, eventId: 'evt_example_0412' },
+      subjectDigest: subjectDigest(subjectOf(2)),
+    },
+  },
+  {
+    name: 'command.denied for a network call',
+    row: {
+      seq: '5',
+      decision: 'command.denied',
+      actorId: 'founder',
+      recordedState: 'BLOCKED_ON_FOUNDER',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0405',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0415' },
+      recordedAt: TC('05'),
+      requestRef: { roomId: T7_ROOM, eventId: 'evt_example_0414' },
+      subjectDigest: subjectDigest(subjectOf(4)),
+    },
+  },
+  {
+    name: 'ceiling.raised, with the new per-room token ceiling',
+    row: {
+      seq: '6',
+      decision: 'ceiling.raised',
+      actorId: 'founder',
+      recordedState: 'BLOCKED_ON_FOUNDER',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0406',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0417' },
+      recordedAt: TC('06'),
+      requestRef: { roomId: T7_ROOM, eventId: 'evt_example_0416' },
+      subjectDigest: subjectDigest(subjectOf(5)),
+      newTokenCeiling: '400000',
+    },
+  },
+];
+
+export function buildDecisionV2VectorFile(): object {
+  return {
+    spec: SPEC_ID_D2,
+    generated_by: 'test/support/generate-journal-vectors.ts',
+    vectors: DECISION_V2_VECTOR_ROWS.map(({ name, row }) => {
+      const bytes = encodeDecisionRecordRowV2(row);
+      return { name, input: row, canonical_hex: hex(bytes), sha256: sha256Hex(bytes) };
+    }),
+  };
+}
+
+type T7ChainEntry =
+  | { readonly recordClass: 'command'; readonly name: string; readonly row: CommandEventRow }
+  | { readonly recordClass: 'decision'; readonly spec: typeof SPEC_ID_D | typeof SPEC_ID_D2; readonly commandId: string; readonly name: string; readonly row: DecisionRecordRowV2 }
+  | { readonly recordClass: 'binding'; readonly commandId: string; readonly name: string; readonly row: BindingRecordRow };
+
+/**
+ * The T7 chain: a plan approved under `BRJ:d:1`, the room's binding, then the
+ * Founder's T7 acts under `BRJ:d:2`, each bound in its stored `command_id`
+ * column to the Builder command its T6 request arose in (T7-COMMAND-ID B1),
+ * each answering a distinct request (C7). The decision rows move from
+ * `BRJ:d:1` to `BRJ:d:2` once (§6.2). The T6 requests themselves are in the
+ * lifecycle log, not the chain (§13 C4); their event ids appear here only in
+ * each act's `request_ref`.
+ */
+export const T7_CHAIN_ROWS: readonly T7ChainEntry[] = [
+  {
+    recordClass: 'command',
+    name: 'planner journaled for the room',
+    row: journaled('1', 'cmd_example_0401', '01', {
+      roomId: T7_ROOM,
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0401' },
+      recordedAt: TC('11'),
+    }),
+  },
+  {
+    recordClass: 'command',
+    name: 'planner completed with its PlanDoc as evidence',
+    row: { seq: '2', eventType: 'completed', commandId: 'cmd_example_0401', evidenceRefs: ['plandoc/example_0401'], recordedAt: TC('12') },
+  },
+  {
+    recordClass: 'decision',
+    spec: SPEC_ID_D,
+    commandId: 'cmd_example_0401',
+    name: 'plan.approved under BRJ:d:1, before the chain moves to BRJ:d:2',
+    row: {
+      seq: '3',
+      decision: 'plan.approved',
+      actorId: 'founder',
+      recordedState: 'PLAN_REVIEW',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      authorizationRef: 'auth_example_0401',
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0402' },
+      recordedAt: TC('13'),
+    },
+  },
+  {
+    recordClass: 'command',
+    name: 'first Builder command journaled, naming the runtime_room.bound entry',
+    row: builderJournaled('4', 'cmd_example_0402', '14', T7_ROOM, 'evt_example_0403'),
+  },
+  {
+    recordClass: 'binding',
+    commandId: 'cmd_example_0402',
+    name: 'the room binding at k+1',
+    row: {
+      seq: '5',
+      event: 'runtime_room.bound',
+      actorId: 'system',
+      lifecycleRoomId: T7_ROOM,
+      runtimeRoomId: 'room-bbbbbbbb-0000-4000-8000-000000000401',
+      gatewayId: BINDING_GATEWAY,
+      recordedState: 'BUILDING',
+      planHash: planHash(PLANDOC_EXAMPLE),
+      lifecycleEventRef: { roomId: T7_ROOM, eventId: 'evt_example_0403' },
+      recordedAt: TC('15'),
+    },
+  },
+  {
+    recordClass: 'command',
+    name: 'the Builder command dispatched',
+    row: {
+      seq: '6',
+      eventType: 'dispatched',
+      commandId: 'cmd_example_0402',
+      runId: 'run_example_0402',
+      provider: 'example-provider',
+      model: 'example-model-2',
+      executionSurface: 'example-builder-surface',
+      evidenceRefs: [],
+      recordedAt: TC('16'),
+    },
+  },
+  {
+    recordClass: 'decision',
+    spec: SPEC_ID_D2,
+    commandId: 'cmd_example_0402',
+    name: 'command.approved under BRJ:d:2, bound to the Builder command',
+    row: { ...(DECISION_V2_VECTOR_ROWS[3] as { row: DecisionRecordRowV2 }).row, seq: '7', recordedAt: TC('17') },
+  },
+  {
+    recordClass: 'decision',
+    spec: SPEC_ID_D2,
+    commandId: 'cmd_example_0402',
+    name: 'decision.answered for a MATERIAL_PLAN_DRIFT request',
+    row: { ...(DECISION_V2_VECTOR_ROWS[2] as { row: DecisionRecordRowV2 }).row, seq: '8', recordedAt: TC('18') },
+  },
+  {
+    recordClass: 'decision',
+    spec: SPEC_ID_D2,
+    commandId: 'cmd_example_0402',
+    name: 'ceiling.raised for the room',
+    row: { ...(DECISION_V2_VECTOR_ROWS[5] as { row: DecisionRecordRowV2 }).row, seq: '9', recordedAt: TC('19') },
+  },
+  {
+    recordClass: 'command',
+    name: 'the Builder command completed',
+    row: { seq: '10', eventType: 'completed', commandId: 'cmd_example_0402', evidenceRefs: ['evidence_example_0402'], recordedAt: TC('20') },
+  },
+];
+
+/** The T7 chain, framed exactly as `chain.json` is, each row with its spec and stored `command_id` column. */
+export function buildChainT7VectorFile(): object {
+  let prior = GENESIS_CHAIN_HASH;
+  const rows = T7_CHAIN_ROWS.map((entry) => {
+    const spec = entry.recordClass === 'command' ? SPEC_ID_C2 : entry.recordClass === 'decision' ? entry.spec : SPEC_ID_E;
+    const bytes =
+      entry.recordClass === 'command'
+        ? encodeCommandEventRowAs(SPEC_ID_C2, entry.row)
+        : entry.recordClass === 'decision'
+          ? entry.spec === SPEC_ID_D
+            ? encodeDecisionRecordRow(entry.row as DecisionRecordRow)
+            : encodeDecisionRecordRowV2(entry.row)
+          : encodeBindingRecordRow(entry.row);
+    const rowChainHash = chainHash(prior, bytes);
+    const built = {
+      name: entry.name,
+      record_class: entry.recordClass,
+      spec,
+      command_id: entry.recordClass === 'command' ? entry.row.commandId : entry.commandId,
+      input: entry.row,
+      canonical_hex: hex(bytes),
+      row_sha256: sha256Hex(bytes),
+      prior_chain_hash: prior,
+      chain_hash: rowChainHash,
+    };
+    prior = rowChainHash;
+    return built;
+  });
+  return {
+    specs: [SPEC_ID_C2, SPEC_ID_D, SPEC_ID_D2, SPEC_ID_E],
+    generated_by: 'test/support/generate-journal-vectors.ts',
+    genesis: GENESIS_CHAIN_HASH,
+    rows,
+  };
+}
+
 /** Every vector file, keyed by its path under `packages/journal/vectors/`. */
 export function buildAllVectorFiles(): ReadonlyMap<string, object> {
   return new Map<string, object>([
@@ -838,6 +1201,9 @@ export function buildAllVectorFiles(): ReadonlyMap<string, object> {
     ['chain.json', buildChainVectorFile()],
     ['chain-v2.json', buildChainV2VectorFile()],
     ['chain-binding.json', buildChainBindingVectorFile()],
+    ['subject.json', buildSubjectVectorFile()],
+    ['decision-row-v2.json', buildDecisionV2VectorFile()],
+    ['chain-t7.json', buildChainT7VectorFile()],
   ]);
 }
 

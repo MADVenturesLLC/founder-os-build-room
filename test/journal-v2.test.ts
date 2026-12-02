@@ -220,7 +220,10 @@ describe('a chain moves from BRJ:c:1 to BRJ:c:2 once and never back', () => {
 
   it('refuses a spec id that names no journal row spec', () => {
     assert.match(commandSpecOrderDefect([SPEC_ID_C, 'BRJ:x:1']) ?? '', /row 1 names no journal row spec/);
-    assert.match(commandSpecOrderDefect([SPEC_ID_C, 'BRJ:d:2']) ?? '', /row 1 names no journal row spec/);
+    // BRJ:d:2 is a decision spec from step 3 (FOUNDER-ACT-20261201-BR-PHASE5-STEP3), skipped as BRJ:d:1 is;
+    // the next unwritten version is still refused.
+    assert.equal(commandSpecOrderDefect([SPEC_ID_C, 'BRJ:d:2', SPEC_ID_C2]), null);
+    assert.match(commandSpecOrderDefect([SPEC_ID_C, 'BRJ:d:3']) ?? '', /row 1 names no journal row spec/);
   });
 });
 
