@@ -29,7 +29,7 @@ import { PlanStore } from '../packages/control-plane/src/plan-store.js';
 import { PostgresLedgerStore } from '../packages/control-plane/src/store.js';
 import { JournalSequenceError, JournalStore } from '../packages/control-plane/src/journal-store.js';
 import { PlanHashMismatchError, decidePlan, type PlanDecisionDeps, type PlanDecisionRequest } from '../packages/control-plane/src/plan-decision.js';
-import type { GovernedCommandRequest } from '../packages/journal/src/index.js';
+import { SPEC_ID_D2, journalRowSpec, type GovernedCommandRequest } from '../packages/journal/src/index.js';
 import type { LifecycleEvent } from '../packages/ledger/src/index.js';
 import type { AddressInfo } from 'node:net';
 import { loadConfig } from '../packages/control-plane/src/config.js';
@@ -301,6 +301,12 @@ describe('plan decision — the decision and its lifecycle event commit together
   it('the journal verifies from genesis over everything the suite wrote', async () => {
     const verdict = await journal!.verify();
     assert.equal(verdict.ok, true, JSON.stringify(verdict));
+  });
+
+  it('writes every decision row under BRJ:d:2, the version a chain moves to once (journal ruling C5)', async () => {
+    const { rows } = await admin!.query<{ row_bytes: Buffer }>("SELECT row_bytes FROM command_journal_events WHERE record_class = 'decision'");
+    assert.ok(rows.length > 0, 'the suite wrote decision rows');
+    for (const row of rows) assert.equal(journalRowSpec(new Uint8Array(row.row_bytes)), SPEC_ID_D2);
   });
 });
 

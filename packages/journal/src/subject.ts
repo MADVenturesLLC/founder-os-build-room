@@ -18,9 +18,12 @@
  * 2026-12-02 in the builder's session, "Withhold whole field"). Where
  * `redactText` would change a value in any way, the value may carry
  * credential material, and a subject carries the fixed `WITHHELD_TEXT` in
- * its place (`withholdSubject`, the constructor callers use); the Founder is
- * never shown part of a command, nor any part of a secret. The Founder's
- * answer is never altered: an answer redaction would change is refused. The
+ * its place (`withholdSubject`, the constructor callers use). The Founder is
+ * never shown part of a command, nor any part of a secret in a shape
+ * `redactText` recognises; a secret in a shape it does not recognise is
+ * carried as given, so withholding is exactly as strong as `redactText`. The
+ * Founder's answer is never altered: an answer redaction would change is
+ * refused. The
  * encoders refuse every free-text value redaction would change, so nothing
  * else can reach the bytes by another path.
  *
@@ -124,7 +127,7 @@ export type TypedSubject = DecisionSubject | CommandSubject | CeilingSubject;
 export interface DecisionAnswer {
   /** The T6 request the answer is to: its room id and lifecycle event id. */
   readonly requestRef: LifecycleEventRef;
-  /** The answer, redacted. */
+  /** The answer, exactly as given: one `redactText` would change is refused, never altered. */
   readonly text: string;
 }
 
