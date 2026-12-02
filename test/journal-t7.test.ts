@@ -336,6 +336,103 @@ describe('journal-t7 · a quoted or escaped secret value is one value (confirmat
   });
 });
 
+describe('journal-t7 · every range is found in the text as written (second confirmation, three P2 at 5a7295f)', () => {
+  it('ends an escaped value at its own end, so the words after it stay words', () => {
+    assert.equal(redactText('--password fixture\\  Bearer fixtureabcdefghijklmn'), '--password [REDACTED] [REDACTED]');
+    assert.equal(redactText('--password fixture\\  --verbose done'), '--password [REDACTED] --verbose done');
+    assert.equal(redactText('DATABASE_URL=fixture\\  npm test'), 'DATABASE_URL=[REDACTED] npm test');
+  });
+
+  it('catches a shape that spans whitespace even where a flag takes its first word', () => {
+    const text = '--password Bearer fixtureabcdefghijklmn';
+    assert.equal(redactText(text), '--password [REDACTED]');
+    const shell = redactSubject({ ...subject(2), commandText: text } as TypedSubject);
+    assert.ok(!Buffer.from(encodeTypedSubject(shell)).toString('latin1').includes('fixtureabcdefghijklmn'));
+  });
+
+  it('never returns text its own guard refuses, a private key after a flag included', () => {
+    const text = '--password -----BEGIN PRIVATE KEY-----fixture-----END PRIVATE KEY-----suffix';
+    const once = redactText(text);
+    assert.equal(textContainsCredentialMaterial(once), false, once);
+    assert.ok(!once.includes('fixture'), once);
+    assert.doesNotThrow(() => encodeTypedSubject(redactSubject({ ...subject(2), commandText: text } as TypedSubject)));
+  });
+});
+
+describe('journal-t7 · a generated battery: no planted secret survives, and redaction never refuses', () => {
+  /** A small deterministic generator (mulberry32), so the battery is the same on every run. */
+  function generator(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const SPACES = [' ', '  ', '\t', '\n', ' \t ', '   '];
+  const FILLER = ['npm', 'run', 'build', '--verbose', '-x', "it's", "user's", '"a quoted phrase"', 'done.', 'path/to/file.ts', "'single'", 'x=1', '--', '-'];
+  const FLAGS = ['--password', '--token', '--api-key', '-secret', '--credential', '--passwd'];
+  const ENV = ['DATABASE_URL', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'PRIVATE_KEY'];
+
+  /** One secret-bearing fragment and the planted strings in it that must not survive. */
+  function secretFragment(pick: <T>(xs: readonly T[]) => T, n: number): { text: string; planted: string[] } {
+    const a = `PLANTa${n}q`;
+    const b = `PLANTb${n}q`;
+    const sp = pick(SPACES);
+    const forms: Array<() => { text: string; planted: string[] }> = [
+      () => ({ text: `${pick(FLAGS)}${sp}${a}`, planted: [a] }),
+      () => ({ text: `${pick(FLAGS)}${sp}"${a} ${b}"`, planted: [a, b] }),
+      () => ({ text: `${pick(FLAGS)}${sp}'${a}  ${b}'`, planted: [a, b] }),
+      () => ({ text: `${pick(FLAGS)}${sp}${a}\\ ${b}`, planted: [a, b] }),
+      () => ({ text: `${pick(FLAGS)}${sp}${a}\\  ${b}`, planted: [a] }),
+      () => ({ text: `${pick(FLAGS)}="${a} ${b}"`, planted: [a, b] }),
+      () => ({ text: `${pick(FLAGS)}=${a}`, planted: [a] }),
+      () => ({ text: `${pick(ENV)}=${a}`, planted: [a] }),
+      () => ({ text: `${pick(ENV)}="${a} ${b}"`, planted: [a, b] }),
+      () => ({ text: `${pick(ENV)}=${a}\\ ${b}`, planted: [a, b] }),
+      () => ({ text: `Bearer${sp}${a}xxxxxxxxxxxxxxxxxxxx`, planted: [a] }),
+      () => ({ text: `${pick(FLAGS)}${sp}Bearer ${a}xxxxxxxxxxxxxxxxxxxx`, planted: [a] }),
+      () => ({ text: `ghp_${a}${'Q'.repeat(24)}`, planted: [a] }),
+      () => ({ text: `postgres://user:${a}@host/db`, planted: [a] }),
+      () => ({ text: `${pick(FLAGS)}${sp}-----BEGIN PRIVATE KEY-----${a}-----END PRIVATE KEY-----${b}`, planted: [a] }),
+    ];
+    return pick(forms)();
+  }
+
+  it('holds over four thousand generated texts', () => {
+    const next = generator(20261201);
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)] as T;
+    const fallbacks: string[] = [];
+    for (let n = 0; n < 4000; n++) {
+      const parts: string[] = [];
+      const planted: string[] = [];
+      const count = 1 + Math.floor(next() * 6);
+      for (let k = 0; k < count; k++) {
+        if (next() < 0.45) {
+          const fragment = secretFragment(pick, n * 10 + k);
+          parts.push(fragment.text);
+          planted.push(...fragment.planted);
+        } else {
+          parts.push(pick(FILLER));
+        }
+      }
+      const text = parts.map((part, k) => (k === 0 ? part : pick(SPACES) + part)).join('');
+      const once = redactText(text);
+      // A whole-value redaction of a text with words besides its secrets, and no private key in it.
+      if (once === '[REDACTED]' && count > 1 && !text.includes('PRIVATE KEY')) fallbacks.push(text);
+      assert.equal(textContainsCredentialMaterial(once), false, `guard refuses redactText's output for ${JSON.stringify(text)}: ${JSON.stringify(once)}`);
+      for (const secret of planted) {
+        assert.ok(!once.includes(secret), `${secret} survives in ${JSON.stringify(once)} from ${JSON.stringify(text)}`);
+      }
+      assert.equal(redactText(text), once, 'deterministic');
+    }
+    // The whole-value fallback is a net, not the mechanism: outside a private key's tail, no text falls back to it.
+    assert.deepEqual(fallbacks.slice(0, 3), [], `${fallbacks.length} texts fell back to a whole-value redaction`);
+  });
+});
+
 describe('journal-t7 · the verifier reads the T7 acts (C7, C9; T7-COMMAND-ID B1, B2)', () => {
   it('passes the committed T7 chain under every rule', () => {
     const records = loadChain();
